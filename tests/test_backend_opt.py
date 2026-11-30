@@ -929,8 +929,7 @@ class TkTests(BackendCase):
         }
         xrd.pages.select(3, animate=False)
 
-        original_temp = Path(tem.temp.name)
-        tem_image = original_temp / 'demo.tif'
+        tem_image = (Path(tem.temp.name) / 'demo.tif').resolve()
         tifffile.imwrite(tem_image, np.full((480, 640), 170, dtype=np.uint8), metadata={'nm_per_pixel': .5})
         diameter_csv = tmp / 'sizes.csv'
         diameter_csv.write_text('radius,diameter_nm\n2,4\n3,6\n4,8\n', encoding='utf-8')
@@ -973,6 +972,8 @@ class TkTests(BackendCase):
             self.assertEqual(new_tem.listbox.curselection(), (0,))
             self.assertEqual(new_tem.column_widget.cget('values'), ('radius', 'diameter_nm'))
             self.assertTrue(new_tem.current.is_file())
+            self.assertEqual(new_tem.current, (Path(new_tem.temp.name) / tem_image.name).resolve())
+            self.assertEqual(new_tem.files, [new_tem.current])
             self.assertEqual(new_tem.vars['nm_per_pixel'].get(), '0.5000')
             self.assertEqual(new_uv.tree.get_children(), ('0',))
             self.assertEqual(len(new_nmr.items_tree.get_children()), 1)

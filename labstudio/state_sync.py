@@ -145,6 +145,7 @@ def _restore_tem_sources(view, state):
         path = Path(view.temp.name) / relative
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(contents)
+        path = path.resolve()
         relocated[original] = path
         if str(original) in state['settings']:
             state['settings'][str(path)] = state['settings'].pop(str(original))

@@ -488,7 +488,10 @@ class Theme:
         if window is None or not window.winfo_exists():
             return
         if sys.platform == 'darwin':
+            if not window.winfo_ismapped():
+                return
             try:
+                window.update_idletasks()
                 appearance = 'darkaqua' if self.mode == 'dark' else 'aqua'
                 window.tk.call('::tk::unsupported::MacWindowStyle', 'appearance', str(window), appearance)
             except tk.TclError:
