@@ -9,7 +9,8 @@ from matplotlib.figure import Figure
 from matplotlib.ticker import AutoMinorLocator
 
 from .core import MODES, read_spectrum, normalize
-from ..widgets import ToolLayout, Segmented, Form, PlotToolbar, section, hint, button_row, ask_string, figure_canvas, fit_figure
+from ..widgets import (ToolLayout, Segmented, Form, PlotToolbar, EmptyState, section, hint, button_row,
+                       ask_string, figure_canvas, fit_figure, mark_valid, enable_tree_reorder)
 from ..i18n import T
 
 COLORS = ['#176b87', '#dc6546', '#4b9664', '#8a65b5', '#bd9532', '#3c5a99', '#c2457a', '#5f7d2b']
@@ -24,12 +25,13 @@ class UVVisView(ttk.Frame):
         self.app, self.theme = app, app.theme
         self.spectra = []
         self.vars = {}
+        self.field_widgets = {}
         self._pending = None
         layout = ToolLayout(self, self.theme, T('UV-Vis 吸收光谱'), T('导入多条光谱，统一归一化后叠加比较；导出图片或处理后的数据'))
         layout.action(T('导出数据…'), self.export_data)
         layout.action(T('导出图片…'), self.export_figure, accent=True)
         self.layout = layout
-        pages = Segmented(layout.controls, self.theme)
+        pages = self.pages = Segmented(layout.controls, self.theme)
         pages.pack(fill='both', expand=True)
         self.build_data(pages.add(T('数据')))
         self.build_figure(pages.add(T('图形')))
@@ -62,13 +64,17 @@ class UVVisView(ttk.Frame):
         scroll.pack(side='right', fill='y')
         self.tree.bind('<ButtonRelease-1>', self.tree_click)
         self.tree.bind('<Double-1>', lambda e: self.rename() if self.tree.identify_column(e.x) == '#3' else None)
-        button_row(body, [(T('重命名'), self.rename), (T('曲线颜色…'), self.pick_color)], pady=(8, 0))
+        enable_tree_reorder(self.tree, self._on_reorder, skip_columns=('#1', '#2'),
+                            on_delete=self.remove, on_move_key=self.move)
+        button_row(body, [(T('上移'), lambda: self.move(-1)), (T('下移'), lambda: self.move(1)),
+                          (T('重命名'), self.rename), (T('曲线颜色…'), self.pick_color)], pady=(8, 0))
         hint(body, T('点击「显示」「导出」两列切换开关；双击名称可重命名；左侧色块就是曲线颜色。'))
         body = section(page, T('归一化'))
         form = Form(body, self.theme, label_width=8)
         self.mode = self.var('mode', MODES[0])
         form.choice(T('方式'), self.mode, MODE_TEXT)
         self.range_row = form.pair(T('区间 (nm)'), self.var('norm_low', '600'), self.var('norm_high', '1300'))
+        self.field_widgets['norm_low'], self.field_widgets['norm_high'] = self.range_row.entries
         self.mode.trace_add('write', lambda *_: self.sync_range())
         self.sync_range()
         hint(body, T('每条曲线各自除以自己的最大值。区间模式只用区间内的最大值，但整条曲线都会被缩放。'))
@@ -78,14 +84,20 @@ class UVVisView(ttk.Frame):
         for child in self.range_row.winfo_children():
             if isinstance(child, ttk.Entry):
                 child.state([state])
+                if state == 'disabled':
+                    mark_valid(child, True)
 
     def build_figure(self, page):
         body = section(page, T('标题与坐标轴'), first=True)
         form = Form(body, self.theme, label_width=10)
         form.entry(T('图标题'), self.var('title', ''))
-        form.pair(T('X 轴 (nm)'), self.var('xmin'), self.var('xmax'))
-        form.pair(T('Y 轴'), self.var('ymin'), self.var('ymax'))
-        hint(body, T('坐标范围留空 = 自动。'))
+        form.entry(T('X 轴标题'), self.var('xlabel', 'Wavelength (nm)'))
+        form.entry(T('Y 轴标题'), self.var('ylabel', ''))
+        xp = form.pair(T('X 轴 (nm)'), self.var('xmin'), self.var('xmax'))
+        yp = form.pair(T('Y 轴'), self.var('ymin'), self.var('ymax'))
+        self.field_widgets['xmin'], self.field_widgets['xmax'] = xp.entries
+        self.field_widgets['ymin'], self.field_widgets['ymax'] = yp.entries
+        hint(body, T('坐标范围留空 = 自动。') + '  ' + T('留空 = 自动（按归一化模式切换）'))
         self.legend = tk.BooleanVar(self, value=True)
         self.grid_lines = tk.BooleanVar(self, value=True)
         form = Form(section(page, T('显示')), self.theme)
@@ -93,8 +105,9 @@ class UVVisView(ttk.Frame):
         form.check(T('网格线'), self.grid_lines, self.schedule)
         body = section(page, T('导出尺寸'))
         form = Form(body, self.theme, label_width=10)
-        form.pair(T('宽 × 高 (英寸)'), self.var('width', '9'), self.var('height', '5.5'), '×')
-        form.entry(T('分辨率 (DPI)'), self.var('dpi', '300'))
+        sp = form.pair(T('宽 × 高 (英寸)'), self.var('width', '9'), self.var('height', '5.5'), '×')
+        self.field_widgets['width'], self.field_widgets['height'] = sp.entries
+        self.field_widgets['dpi'] = form.entry(T('分辨率 (DPI)'), self.var('dpi', '300'))
         hint(body, T('预览按导出比例缩放显示；尺寸 1–40 英寸，DPI 72–1200。'))
 
     def build_preview(self, parent):
@@ -110,8 +123,10 @@ class UVVisView(ttk.Frame):
         self.stage.pack(fill='both', expand=True, padx=self.theme.px(16), pady=self.theme.px(12))
         self.canvas = figure_canvas(self.figure, self.stage)
         self.toolbar = PlotToolbar(parent, self.theme, self.canvas)
-        self.toolbar.pack(side='bottom', fill='x', padx=self.theme.px(14), pady=self.theme.pad(0, 10), before=self.stage)
-        self.empty = ttk.Label(self.stage, text=T('点击「添加光谱…」导入 CSV / TXT 光谱文件'), style='PreviewEmpty.TLabel')
+        self.empty = EmptyState(
+            self.stage, self.theme, T('点击「添加光谱…」导入 CSV / TXT 光谱文件'),
+            actions=[(T('添加光谱…'), self.add_files, True)],
+            icon=getattr(self.app, '_icon_sources', {}).get('uvvis'))
         self._fit_job = None
         self.stage.bind('<Configure>', self.schedule_fit)
 
@@ -131,25 +146,61 @@ class UVVisView(ttk.Frame):
             self.tree.tag_configure(tag, foreground=self.theme.c['text'] if curve['show'] else self.theme.c['faint'])
         if select is not None and 0 <= select < len(self.spectra):
             self.tree.selection_set(str(select))
+            self.tree.see(str(select))
 
     def selected(self):
         chosen = self.tree.selection()
         return int(chosen[0]) if chosen else None
 
+    def _on_reorder(self, new_iids):
+        order = [int(i) for i in new_iids]
+        if order != list(range(len(self.spectra))):
+            sel = self.selected()
+            moved_item = self.spectra[sel] if sel is not None else None
+            self.spectra = [self.spectra[i] for i in order]
+            new_sel = self.spectra.index(moved_item) if moved_item in self.spectra else None
+            self.refresh_list(new_sel)
+            self.update_plot(quiet=True)
+
+    def move(self, step):
+        i = self.selected()
+        if i is None or not 0 <= i + step < len(self.spectra):
+            return 'break'
+        self.spectra[i], self.spectra[i + step] = self.spectra[i + step], self.spectra[i]
+        self.refresh_list(i + step)
+        self.update_plot(quiet=True)
+        return 'break'
+
     def tree_click(self, event):
         row = self.tree.identify_row(event.y)
         column = self.tree.identify_column(event.x)
-        if not row or column not in ('#1', '#2'):
+        if not row or column not in ('#1', '#2') or not self.tree.exists(row):
             return
-        curve = self.spectra[int(row)]
+        idx = int(row)
+        if idx >= len(self.spectra):
+            return
+        curve = self.spectra[idx]
         key = 'show' if column == '#1' else 'export'
         curve[key] = not curve[key]
-        self.refresh_list(int(row))
+        self.refresh_list(idx)
         self.schedule()
 
     def add_files(self):
         paths = filedialog.askopenfilenames(title=T('添加光谱'), filetypes=[(T('光谱文件'), '*.csv *.txt *.dat'), (T('所有文件'), '*.*')])
         self.load_paths(paths)
+
+    def handle_drop(self, paths):
+        valid = []
+        for p in paths:
+            p = Path(p)
+            if p.is_dir():
+                valid.extend(sorted(f for f in p.iterdir() if f.is_file() and f.suffix.lower() in ('.csv', '.txt', '.dat')))
+            elif p.is_file() and p.suffix.lower() in ('.csv', '.txt', '.dat'):
+                valid.append(p)
+        if not valid:
+            return False
+        self.load_paths([str(p) for p in valid])
+        return True
 
     def load_paths(self, paths):
         errors = []
@@ -199,31 +250,49 @@ class UVVisView(ttk.Frame):
             if self.theme.contrast(color) < 1.6:
                 self.app.status(T('这个颜色在白色背景的图上很难看清，建议选深一点的颜色。'), 'error', timeout=12000)
 
-    # ---------- plotting (logic unchanged from UV-Vis Plotter) ----------
-    def number(self, key):
+    # ---------- plotting ----------
+    def number(self, key, allow_empty=True):
+        w = self.field_widgets.get(key)
         value = self.vars[key].get().strip()
         if not value:
+            mark_valid(w, allow_empty)
             return None
-        number = float(value)
-        if not math.isfinite(number):
-            raise ValueError('Limits must be finite numbers.')
+        try:
+            number = float(value)
+            if not math.isfinite(number):
+                raise ValueError('Limits must be finite numbers.')
+        except ValueError:
+            mark_valid(w, False)
+            raise
+        mark_valid(w, True)
         return number
 
     def dimensions(self):
-        width, height, dpi = (self.number(k) for k in ('width', 'height', 'dpi'))
-        if width is None or height is None or dpi is None or not (1 <= width <= 40 and 1 <= height <= 40 and 72 <= dpi <= 1200):
+        width = self.number('width', allow_empty=False)
+        height = self.number('height', allow_empty=False)
+        dpi = self.number('dpi', allow_empty=False)
+        ok_w = width is not None and 1 <= width <= 40
+        ok_h = height is not None and 1 <= height <= 40
+        ok_d = dpi is not None and 72 <= dpi <= 1200
+        mark_valid(self.field_widgets.get('width'), ok_w)
+        mark_valid(self.field_widgets.get('height'), ok_h)
+        mark_valid(self.field_widgets.get('dpi'), ok_d)
+        if not (ok_w and ok_h and ok_d):
             raise ValueError(T('图片尺寸需在 1–40 英寸之间，DPI 在 72–1200 之间。'))
         if width * height * dpi * dpi > 100_000_000:
+            mark_valid(self.field_widgets.get('dpi'), False)
             raise ValueError(T('导出图片超过 1 亿像素，请减小尺寸或 DPI。'))
         return width, height, dpi
 
     def prepare(self, purpose='show'):
         limits = [self.number(k) for k in ('xmin', 'xmax', 'ymin', 'ymax')]
-        for lo, hi in (limits[:2], limits[2:]):
+        for (k0, k1), (lo, hi) in ((('xmin', 'xmax'), limits[:2]), (('ymin', 'ymax'), limits[2:])):
             if lo is not None and hi is not None and lo >= hi:
+                mark_valid(self.field_widgets.get(k0), False)
+                mark_valid(self.field_widgets.get(k1), False)
                 raise ValueError(T('坐标轴最小值必须小于最大值。'))
         mode = self.mode.get()
-        low, high = (self.number('norm_low'), self.number('norm_high')) if mode == MODES[1] else (None, None)
+        low, high = (self.number('norm_low', allow_empty=False), self.number('norm_high', allow_empty=False)) if mode == MODES[1] else (None, None)
         processed = []
         for curve in self.spectra:
             if not curve.get(purpose, True):
@@ -242,8 +311,11 @@ class UVVisView(ttk.Frame):
         for curve, y, peak in processed:
             ax.plot(curve['x'], y, color=curve['color'], linewidth=1.8, label=curve['label'])
         ax.set_title(self.vars['title'].get(), fontsize=19, pad=20)
-        ax.set_xlabel('Wavelength (nm)', fontsize=13, labelpad=10)
-        ax.set_ylabel('Absorbance (a.u.)' if self.mode.get() == MODES[2] else 'Normalized absorbance (a.u.)', fontsize=13, labelpad=10)
+        xlabel = self.vars['xlabel'].get().strip() if 'xlabel' in self.vars else 'Wavelength (nm)'
+        default_ylabel = 'Absorbance (a.u.)' if self.mode.get() == MODES[2] else 'Normalized absorbance (a.u.)'
+        ylabel = (self.vars['ylabel'].get().strip() if 'ylabel' in self.vars else '') or default_ylabel
+        ax.set_xlabel(xlabel, fontsize=13, labelpad=10)
+        ax.set_ylabel(ylabel, fontsize=13, labelpad=10)
         if self.grid_lines.get():
             ax.grid(True, color='#d6d6d6', linewidth=1)
         ax.set_axisbelow(True)
@@ -263,7 +335,7 @@ class UVVisView(ttk.Frame):
     def schedule(self, *_):
         if self._pending is not None:
             self.after_cancel(self._pending)
-        self._pending = self.after(450, lambda: self.update_plot(quiet=True))
+        self._pending = self.after(380, lambda: self.update_plot(quiet=True))
 
     def update_plot(self, quiet=False):
         self._pending = None
@@ -276,14 +348,23 @@ class UVVisView(ttk.Frame):
             else:
                 messagebox.showerror(T('无法绘图'), str(exc))
             return None
-        self.fit_preview()
-        self.canvas.draw_idle()
+        self.toolbar.reset_history()
         if self.spectra:
+            if not self.toolbar.winfo_ismapped():
+                self.toolbar.pack(side='bottom', fill='x', padx=self.theme.px(14), pady=self.theme.pad(0, 10), before=self.stage)
             self.empty.place_forget()
+            self.fit_preview()
+            self.canvas.draw_idle()
+            peaks = '  ·  '.join(T('{name} 最大值 {peak}').format(name=c['label'], peak=f'{p:.4g}') for c, y, p in processed if p is not None)
+            self.info.set(T('{n} 条显示  ·  导出 {w} × {h} in @ {dpi} DPI').format(n=len(processed), w=f'{w:g}', h=f'{h:g}', dpi=f'{dpi:g}') + (f'  ·  {peaks}' if peaks else ''))
         else:
+            self.toolbar.pack_forget()
+            self.canvas.get_tk_widget().place_forget()
+            shadow = getattr(self.stage, '_shadow', None)
+            if shadow is not None and shadow.winfo_exists():
+                shadow.place_forget()
             self.empty.place(relx=.5, rely=.5, anchor='center')
-        peaks = '  ·  '.join(T('{name} 最大值 {peak}').format(name=c['label'], peak=f'{p:.4g}') for c, y, p in processed if p is not None)
-        self.info.set(T('{n} 条显示  ·  导出 {w} × {h} in @ {dpi} DPI').format(n=len(processed), w=f'{w:g}', h=f'{h:g}', dpi=f'{dpi:g}') + (f'  ·  {peaks}' if peaks else ''))
+            self.info.set('')
         return processed
 
     def schedule_fit(self, event=None):
@@ -291,10 +372,12 @@ class UVVisView(ttk.Frame):
             return
         if self._fit_job is not None:
             self.after_cancel(self._fit_job)
-        self._fit_job = self.after(150, self.fit_preview)
+        self._fit_job = self.after(120, self.fit_preview)
 
     def fit_preview(self, event=None):
         self._fit_job = None
+        if not self.spectra:
+            return
         try:
             width, height, _ = self.dimensions()
         except ValueError:

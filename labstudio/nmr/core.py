@@ -15,6 +15,8 @@ from matplotlib.gridspec import GridSpec
 from matplotlib.ticker import MaxNLocator
 from matplotlib.transforms import ScaledTranslation
 
+from ..i18n import T
+
 # Okabe-Ito colour-blind-safe palette (no red / green pair)
 PALETTE = {'black': '#000000', 'blue': '#0072B2', 'orange': '#E69F00', 'pink': '#CC79A7', 'sky': '#56B4E9',
            'vermillion': '#D55E00', 'yellow': '#F0E442', 'grey': '#555555'}
@@ -46,7 +48,8 @@ def default_doc():
 # ------------------------------------------------------------------ reading
 def read_jcamp(path):
     """##$KEY= value pairs of a Bruker parameter file (acqus, procs)."""
-    text = open(path, encoding='latin-1').read()
+    with open(path, encoding='latin-1') as stream:
+        text = stream.read()
     out = {}
     for m in re.finditer(r'##\$([A-Za-z0-9_]+)=\s*(<([^>]*)>|\([^)]*\)[^#]*|[^\n]*)', text):
         key, raw = m.group(1), m.group(2).strip()
@@ -101,31 +104,49 @@ def read_bruker(pdata):
             'sf': float(procs['SF']), 'kind': kind_of(nuc, pulprog)}
 
 
+def _is_dataless(path) -> bool:
+    try:
+        return bool(getattr(os.stat(path, follow_symlinks=False), 'st_flags', 0) & 0x40000000)
+    except OSError:
+        return True
+
+
 def scan(root, max_depth=4):
-    """Every 1D experiment (folder with acqus and pdata/1/1r) below root."""
+    """Every 1D experiment below root, including cloud-only placeholders."""
     items = []
     root = os.path.normpath(root)
     for dirpath, dirs, files in os.walk(root):
         if os.path.relpath(dirpath, root).count(os.sep) >= max_depth:
             dirs[:] = []
-        if 'acqus' not in files or not os.path.isfile(os.path.join(dirpath, 'pdata', '1', '1r')):
+        if 'acqus' not in files and '.acqus.icloud' not in files:
+            continue
+        pdata = os.path.join(dirpath, 'pdata', '1')
+        spectrum = os.path.join(pdata, '1r')
+        has_spectrum = os.path.isfile(spectrum)
+        if not has_spectrum and not os.path.isfile(os.path.join(pdata, '.1r.icloud')):
             continue
         dirs[:] = []
-        if os.path.isfile(os.path.join(dirpath, 'acqu2s')):
+        if 'acqu2s' in files or '.acqu2s.icloud' in files:
             continue
-        try:
-            par = read_jcamp(os.path.join(dirpath, 'acqus'))
-        except OSError:  # e.g. a OneDrive file that is not downloaded
-            par = None
+        acqus = os.path.join(dirpath, 'acqus')
+        par = None
+        if 'acqus' in files and has_spectrum and not (_is_dataless(acqus) or _is_dataless(spectrum)):
+            try:
+                par = read_jcamp(acqus)
+            except OSError:  # e.g. a OneDrive file that is not downloaded
+                pass
         rel = os.path.relpath(dirpath, root).replace('\\', '/')
         sample, _, expno = rel.rpartition('/')
         title = ''
-        try:
-            lines = open(os.path.join(dirpath, 'pdata', '1', 'title'), encoding='latin-1').read().strip().splitlines()
-            title = lines[0][:80] if lines else ''
-        except OSError:
-            pass
-        items.append({'path': os.path.join(dirpath, 'pdata', '1'), 'sample': sample or os.path.basename(root),
+        title_path = os.path.join(pdata, 'title')
+        if par and not _is_dataless(title_path):
+            try:
+                with open(title_path, encoding='latin-1') as stream:
+                    lines = stream.read().strip().splitlines()
+                title = lines[0][:80] if lines else ''
+            except OSError:
+                pass
+        items.append({'path': pdata, 'sample': sample or os.path.basename(root),
                       'expno': expno or rel, 'nuc': str(par.get('NUC1', '?')) if par else '?',
                       'pulprog': str(par.get('PULPROG', '')) if par else '',
                       'kind': kind_of(par.get('NUC1'), par.get('PULPROG')) if par else 'offline',
@@ -205,11 +226,11 @@ def auto_reference(pdata):
         if sib:
             shift, note = solvent_shift(read_bruker(sib))
             if shift is not None:
-                return shift, 'from 13C of the same sample (' + note + ')'
-        return 0.0, 'TopSpin referencing (no 13C spectrum of this sample)'
+                return shift, T('来自同一样品的 13C 谱（{note}）').format(note=note)
+        return 0.0, T('TopSpin 原始定标（该样品无 13C 谱）')
     shift, note = solvent_shift(sp)
     if shift is None:
-        return 0.0, 'TopSpin referencing (no solvent rule for %s / %s)' % (sp['nuc'], sp['solvent'] or '-')
+        return 0.0, T('TopSpin 原始定标（无 {nuc} / {solvent} 溶剂规则）').format(nuc=sp['nuc'], solvent=sp['solvent'] or '-')
     return shift, note
 
 
@@ -567,7 +588,7 @@ def render(doc, fig):
     traces = [t for t in doc.get('traces', []) if t.get('visible', True)]
     structs = [s for s in doc.get('structures', []) if s.get('smiles')]
     if structs and not rdkit_available():
-        issues.append({'ids': [], 'msg': 'structures need RDKit (pip install rdkit); not drawn'})
+        issues.append({'ids': [], 'msg': T('绘制结构式需要安装 RDKit（pip install rdkit）')})
         structs = []
     sfrac = float(doc.get('struct_frac', 0.26)) if structs else 0.0
     segs = [list(map(float, s)) for s in (doc.get('segments') or [])]
@@ -581,6 +602,8 @@ def render(doc, fig):
     axes = [fig.add_subplot(gs[0, k]) for k in range(len(segs))]
     n = len(traces)
     step = float(doc.get('step', 1.3))
+    name_left = segs[0][0] - 0.015 * widths[0]
+    name_right = segs[0][0] - 0.12 * widths[0]
     max_mag = float(doc.get('max_mag', 4))
     clip = float(doc.get('clip', 1.0))
     signed = bool(doc.get('signed', False))
@@ -606,6 +629,8 @@ def render(doc, fig):
         off = pos * step + float(tr.get('dy', 0))
         gain = float(tr.get('scale', 1))
         color = hexc(tr.get('color', 'black'))
+        name_id = 'name:' + tr['id']
+        name_y = float(doc.get('name_y', 0.3))
         m0 = (ppm < segs[0][0]) & (ppm > segs[0][1])
         base0 = float(np.abs(d[m0]).max()) if m0.any() else 1.0
         ref_sc = None
@@ -628,6 +653,12 @@ def render(doc, fig):
             y = d / sc * gain
             clipped = y[m].max() > clip
             y = np.clip(y, -clip if signed else -0.08, clip)
+            if k == 0 and name_id not in offsets:
+                nearby = y[m & (ppm >= name_right) & (ppm <= name_left)]
+                if nearby.size and nearby.min() <= name_y + 0.18:
+                    local_top = float(nearby.max())
+                    if local_top >= name_y - 0.04:
+                        name_y = max(name_y, min(local_top + 0.08, step - 0.22))
             nn = sig / sc * gain
             line, = ax.plot(ppm[m], y[m] + off, color=color, lw=lw, solid_joinstyle='round')
             line._nmr_trace = tr['id']
@@ -663,8 +694,7 @@ def render(doc, fig):
                 put(ax, 'peak:%s:%s' % (p['id'], tr['id']), ppm[j], y[ww].max() + off + 0.04, p['label'],
                     color=hexc(p['color']), ha='center', va='bottom', fontweight='bold')
         draw_integrals(doc, tr, ppm, d, off, axes, segs, put, lw)
-        hi0, lo0 = segs[0]
-        put(axes[0], 'name:' + tr['id'], hi0 - 0.015 * abs(hi0 - lo0), off + float(doc.get('name_y', 0.3)),
+        put(axes[0], name_id, name_left, off + name_y,
             tr.get('label', ''), ha='left', va='bottom', color=color if doc.get('color_names') else 'black')
 
     for k, (ax, (hi, lo)) in enumerate(zip(axes, segs)):
@@ -721,7 +751,7 @@ def render(doc, fig):
                                               json.dumps(parse_map(s.get('notes', '')))))
             except Exception as error:  # noqa: BLE001 - a bad SMILES must not stop the figure
                 images.append(None)
-                issues.append({'ids': [], 'msg': 'structure %d: %s' % (r + 1, error)})
+                issues.append({'ids': [], 'msg': T('结构式 {index}：{error}').format(index=r + 1, error=error)})
         IW = max([im.shape[1] for im in images if im is not None] or [1])  # one pixel scale for all structures
         IH = max([im.shape[0] for im in images if im is not None] or [1])
         for r, s in enumerate(structs):
@@ -813,7 +843,8 @@ def check_overlaps(fig, labels, axes):
     for i, (t1, b1) in enumerate(boxes):
         for t2, b2 in boxes[i + 1:] + ticks:
             if b1.padded(0.5).overlaps(b2):
-                add([t1._nmr_id] + ([t2._nmr_id] if hasattr(t2, '_nmr_id') else []), f'"{short(t1)}" overlaps "{short(t2)}"')
+                add([t1._nmr_id] + ([t2._nmr_id] if hasattr(t2, '_nmr_id') else []),
+                    T('「{a}」与「{b}」重叠').format(a=short(t1), b=short(t2)))
     for ax in axes:
         lines = [ln for ln in ax.get_lines() if hasattr(ln, '_nmr_trace')]
         xys = [ln.get_transform().transform(np.column_stack(ln.get_data())) for ln in lines]
@@ -821,12 +852,12 @@ def check_overlaps(fig, labels, axes):
             bp = b.padded(-1)
             for xy in xys:
                 if ((xy[:, 0] > bp.x0) & (xy[:, 0] < bp.x1) & (xy[:, 1] > bp.y0) & (xy[:, 1] < bp.y1)).any():
-                    add([t._nmr_id], f'"{short(t)}" crosses a spectrum')
+                    add([t._nmr_id], T('「{a}」穿过谱线').format(a=short(t)))
                     break
     W, H = fig.bbox.width, fig.bbox.height
     for t, b in boxes:
         if b.x0 < -1 or b.x1 > W + 1 or b.y0 < -1 or b.y1 > H + 1:
-            add([t._nmr_id], f'"{short(t)}" is outside the figure')
+            add([t._nmr_id], T('「{a}」超出图框').format(a=short(t)))
     return out
 
 

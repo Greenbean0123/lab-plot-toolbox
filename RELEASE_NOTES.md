@@ -1,6 +1,6 @@
-## Lab Plot Toolbox 0.1.7
+## Lab Plot Toolbox 0.1.8
 
-**New look, and smoother switching.** A calmer, lighter interface, and tools and tabs now answer the click at once.
+**Drag-and-drop anywhere, redesigned XRD Layers, faster previews, and native macOS polish.**
 
 TEM scale bars and size distributions, stacked XRD patterns with phase identification, UV-Vis spectra and NMR spectra — one window.
 
@@ -8,9 +8,9 @@ TEM scale bars and size distributions, stacked XRD patterns with phase identific
 
 | System | File |
 |---|---|
-| Windows 10 / 11 (64-bit) | `LabPlotToolbox-0.1.7-Windows-x64.exe` (single file) or `…-Windows-x64.zip` (folder, starts faster) |
-| macOS 11+ on Apple silicon (M1–M4) | `LabPlotToolbox-0.1.7-macOS-arm64.dmg` |
-| macOS 11+ on Intel | `LabPlotToolbox-0.1.7-macOS-x86_64.dmg` |
+| Windows 10 / 11 (64-bit) | `LabPlotToolbox-0.1.8-Windows-x64.exe` (single file) or `…-Windows-x64.zip` (folder, starts faster) |
+| macOS 11+ on Apple silicon (M1–M4) | `LabPlotToolbox-0.1.8-macOS-arm64.dmg` |
+| macOS 11+ on Intel | `LabPlotToolbox-0.1.8-macOS-x86_64.dmg` |
 
 Every package was started once on its build machine and passed an automatic self-test of all four tools.
 
@@ -19,28 +19,22 @@ Every package was started once on its build machine and passed an automatic self
 
 **Windows:** SmartScreen may warn about an unknown publisher; choose **More info** → **Run anyway**.
 
-Installed 0.1.6 apps offer this version at startup (Settings → Updates).
+Installed 0.1.7 apps offer this version at startup (Settings → Updates).
 
-### Interface
+### Drag & drop and file formats
 
-- Warm neutral greys and near-black text; blue now marks only selection and focus, and the main action button is dark
-- Light sidebar; the current tool sits on a raised white pill
-- Borderless filled buttons and fields, flat cards with a hairline edge instead of a drop shadow
-- Figure previews sit on a plain sheet with a thin outline (no shadow)
-- Dark theme reworked in the same palette
+- Drop files or folders directly into the window on both Windows (native OLE `IDropTarget`) and macOS (native Cocoa + Dock icon / Finder *Open With*), with live hover highlights and cross-tool routing
+- XRD now imports standard 2-column patterns (`.csv`, `.txt`, `.dat`, `.xy`, `.asc` without a background column) in addition to 3-column Rietveld CSVs
 
-### Smoother
+### Interface & workflow polish
 
-- Switching tools or tabs responds immediately instead of after the highlight animation
-- No more ghost of the previous page while the new one draws
-- Tab switches are several times faster: pages stay laid out and are brought to the front instead of being rebuilt
-- Collapsing and expanding the sidebar slides instead of resizing, at a much higher frame rate
-- Resizing the window no longer redraws the figures of hidden tools; each one refits when you open it
+- **XRD Layers**: embedded dashed drop zone when empty, live layer counter with quick *Show all / Hide all / Clear* links, distinct 3-stick badges for reference cards, click-swatch recoloring, context menu, and an inline selected-layer style bar
+- **Interactive empty states**: quick-action cards across XRD, TEM, UV-Vis and NMR, hiding inactive toolbars until data is loaded
+- **Progressive disclosure & validation**: TEM histogram-overlay and zoomed-inset detail panels expand only when enabled; invalid numeric fields highlight inline without modal interruptions; unselected NMR detail forms disable cleanly
+- **Lossless language switching**: switching between English and Chinese preserves open patterns, images, spectra, NMR documents and settings
+- **Native dark/light window chrome**: title bars match the active theme on Windows 10/11 and macOS Aqua
 
-### Also in this toolbox
+### macOS adaptation & performance
 
-- XRD: stacked patterns with reference cards, multi-phase matching, Scherrer size
-- TEM: automatic scale-bar reading, inset, size distribution
-- UV-Vis: three normalization modes
-- NMR: stacked Bruker spectra with automatic referencing, integration and peak picking
-- English / Chinese interface, light / dark theme, signed automatic updates
+- Native macOS menu bar (*Settings…* `⌘,`, safe *Quit* `⌘Q`, *Edit* / *View* / *Window* menus, `⌘R` refresh, `⌘1`–`⌘4` tool switching), two-finger / `Control`-click context menus, smooth trackpad zooming in TEM, `⌘`+scroll scaling in NMR, iCloud Drive dataless placeholder detection without blocking scans, and a double-clickable `启动.command` launcher
+- Faster theme/scale switching via 9-slice shape caching, cached XRD sample reads with Figure reuse, asynchronous NMR folder scanning, and cancellable TEM batch exports

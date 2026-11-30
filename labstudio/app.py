@@ -4,13 +4,17 @@ import os
 import sys
 import tkinter as tk
 import traceback
+from pathlib import Path
 from tkinter import ttk, messagebox
 
 from PIL import Image, ImageTk
 
+from .async_tasks import TaskRunner
+from .dnd import enable_file_drop
 from .paths import APP_VERSION, ASSETS, Preferences
+from . import state_sync
 from .theme import Theme
-from .widgets import install_wheel_router, Tooltip
+from .widgets import install_wheel_router, Tooltip, DropBanner
 from .i18n import T, LANGUAGES, app_name, get_language, set_language
 
 NAV_GLIDE_MS = 180  # accent bar glide (tool switches move it at once, before the page swap)
@@ -35,43 +39,99 @@ class LabStudio(tk.Tk):
         self.tk.call('tk', 'appname', 'Lab Plot Toolbox')
         sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
         self.dpi = d = max(1.0, self.winfo_fpixels('1i') / 96)
-        w, h = min(round(1480 * d), sw - 80), min(round(940 * d), sh - 110)
-        self.geometry(f'{w}x{h}+{max(0, (sw - w) // 2)}+{max(0, (sh - h) // 3)}')
-        self.minsize(min(round(1000 * d), sw - 80), min(round(600 * d), sh - 110))
-        self.icons = {}
-        icon_path = ASSETS / 'app.png'
-        if icon_path.is_file():
-            self.icons['app'] = ImageTk.PhotoImage(Image.open(icon_path).resize((64, 64), Image.Resampling.LANCZOS))
-            self.icons['brand'] = ImageTk.PhotoImage(Image.open(icon_path).resize((round(30 * d), round(30 * d)), Image.Resampling.LANCZOS))
-            try:
-                self.iconphoto(True, self.icons['app'])
-            except tk.TclError:
-                pass
         self.theme = Theme(self, self.prefs.get('theme', 'light'), self.prefs.get('scale', '100%'))
         self.theme.set_language(get_language())
+        w, h = min(round(1480 * d), sw - 80), min(round(940 * d), sh - 110)
+        min_y = 32 if sys.platform == 'darwin' else 0
+        self.geometry(f'{w}x{h}+{max(0, (sw - w) // 2)}+{max(min_y, (sh - h) // 3)}')
+        self._apply_minsize()
+        self.icons = {}
+        self._icon_sources = {}
+        self._icon_scale_key = None
+        icon_path = ASSETS / 'app.png'
+        if icon_path.is_file():
+            src = Image.open(icon_path).convert('RGBA')
+            self._icon_sources['app'] = src
+            self.icons['app'] = ImageTk.PhotoImage(src.resize((64, 64), Image.Resampling.LANCZOS))
+            if not (sys.platform == 'darwin' and getattr(sys, 'frozen', False)):
+                try:
+                    self.iconphoto(True, self.icons['app'])
+                except tk.TclError:
+                    pass
+        for key, *_ in TOOLS:
+            p = ASSETS / f'{key}.png'
+            if p.is_file():
+                self._icon_sources[key] = Image.open(p).convert('RGBA')
         from .update.manager import UpdateManager
         self.updates = UpdateManager(self)
+        self.tasks = TaskRunner(self)
         self.views, self.nav_buttons = {}, {}
+        self._restoring_snapshots = {}
         self.current = None
         self.sidebar_expanded = bool(self.prefs.get('sidebar_expanded', True))
+        self._sidebar_factor = self.theme.factor
         self._status_job = None
-        self.theme.apply()  # creates the icons used while building
+        self.theme.apply()  # creates the elements and icons once before building
         self.build()
-        self.theme.apply()
+        if sys.platform == 'darwin':
+            self.build_mac_menubar()
         install_wheel_router(self)
-        self.protocol('WM_DELETE_WINDOW', self.close)
-        self.bind_all('<Control-o>', lambda e: self.shortcut('shortcut_open'))
-        self.bind_all('<Control-s>', lambda e: self.shortcut('shortcut_save'))
+        self.protocol('WM_DELETE_WINDOW', self.request_close)
+        for mod in (('<Control-', '<Command-') if sys.platform == 'darwin' else ('<Control-',)):
+            self.bind_all(f'{mod}o>', lambda e: self.shortcut('shortcut_open'))
+            self.bind_all(f'{mod}s>', lambda e: self.shortcut('shortcut_save'))
+            self.bind_all(f'{mod}comma>', self.open_settings)
+            self.bind_all(f'{mod}z>', self._shortcut_undo)
+            self.bind_all(f'{mod}y>', self._shortcut_redo)
+            self.bind_all(f'{mod}Z>', self._shortcut_redo)
+        if sys.platform == 'darwin':
+            self.bind_all('<Command-r>', lambda e: self.shortcut('shortcut_refresh'))
+            for idx, (tool_key, *_) in enumerate(TOOLS, 1):
+                self.bind_all(f'<Command-Key-{idx}>', lambda e, k=tool_key: self.show(k))
         self.bind_all('<F5>', lambda e: self.shortcut('shortcut_refresh'))
-        self.bind_all('<Control-comma>', self.open_settings)
         self.report_callback_exception = self.callback_error
         self.deiconify()
+        self.theme.sync_window_chrome(self)
+        try:
+            self._drop_cleanup = enable_file_drop(self, self.on_file_drop, on_drag_state=self.on_file_drag_state)
+        except TypeError:
+            self._drop_cleanup = enable_file_drop(self, self.on_file_drop)
         self.after(1000, self.updates.start)
         self.after(30, lambda: self.show(initial_tool or self.prefs.get('tool', TOOLS[0][0])))
+
+    def _apply_minsize(self):
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        d = self.dpi
+        scale_boost = max(1.0, min(1.25, self.theme.factor))
+        self.minsize(min(round(1000 * d * scale_boost), sw - 80), min(round(600 * d * scale_boost), sh - 110))
+
+    def _ensure_scaled_icons(self):
+        key = (self.dpi, self.theme.factor)
+        if self._icon_scale_key == key:
+            return
+        self._icon_scale_key = key
+        if 'app' in self._icon_sources:
+            bs = self.theme.px(28)
+            self.icons['brand'] = ImageTk.PhotoImage(self._icon_sources['app'].resize((bs, bs), Image.Resampling.LANCZOS))
+        icon_size = self.theme.px(26)
+        for tool_key, *_ in TOOLS:
+            if tool_key in self._icon_sources:
+                self.icons[tool_key] = ImageTk.PhotoImage(
+                    self._icon_sources[tool_key].resize((icon_size, icon_size), Image.Resampling.LANCZOS))
+
+    def _on_theme_changed(self):
+        if self.theme.factor != self._sidebar_factor:
+            self._sidebar_factor = self.theme.factor
+            self._apply_minsize()
+            if self._sidebar_job is None:
+                self.build_sidebar(animate=False)
+        else:
+            self.move_indicator(animate=False)
 
     # ---------- layout ----------
     def build(self):
         pad = self.theme.pad
+        self._sidebar_factor = self.theme.factor
         # The sidebar is an overlay placed above a same-width placeholder in the layout. Animating the overlay's width
         # only clips it; the rest of the window is laid out once, when the animation ends.
         self.sidebar_space = ttk.Frame(self, style='Canvas.TFrame', width=1)
@@ -82,7 +142,7 @@ class LabStudio(tk.Tk):
         self._swap_job = None
         self._deferred = {}  # hidden tool -> figure refit to run when it is shown again
         self.build_sidebar()
-        self.theme.subscribe(lambda: self.move_indicator(animate=False))
+        self.theme.subscribe(self._on_theme_changed)
         # Main area
         main = ttk.Frame(self, style='Canvas.TFrame')
         main.pack(side='left', fill='both', expand=True)
@@ -96,23 +156,26 @@ class LabStudio(tk.Tk):
         self.status_label = ttk.Label(status_row, textvariable=self.status_var, style='Status.TLabel', anchor='w')
         self.status_label.pack(side='left', fill='x', expand=True)
         # Settings live in the bottom-right corner: always reachable, out of the way.
-        gear = ttk.Button(status_row, text=' ' + T('设置'), image=self.theme.icon('gear'), compound='left',
+        gear = ttk.Button(status_row, text=' ' + T('设置'), width=0, image=self.theme.icon('gear'), compound='left',
                           style='PreviewTool.TButton', command=self.open_settings)
         gear.pack(side='right', pady=pad(3))
         # Shown only when a newer signed release is available.
-        self.update_button = ttk.Button(status_row, style='HeadAccent.TButton', command=lambda: self.updates.install())
+        self.update_button = ttk.Button(status_row, width=0, style='HeadAccent.TButton', command=lambda: self.updates.install())
         self.update_anchor = gear
         self.show_update_button(self.updates.release)
-        ttk.Label(status_row, text=T('Ctrl+O 打开 · Ctrl+S 导出 · F5 刷新预览'), style='Status.TLabel').pack(side='right', padx=pad(0, 6))
+        shortcut_text = T('⌘O 打开 · ⌘S 导出 · ⌘R 刷新预览') if sys.platform == 'darwin' else T('Ctrl+O 打开 · Ctrl+S 导出 · F5 刷新预览')
+        ttk.Label(status_row, text=shortcut_text, style='Status.TLabel').pack(side='right', padx=pad(0, 6))
         self.stage = ttk.Frame(main, style='Canvas.TFrame')
         self.stage.pack(fill='both', expand=True)
         self.stage.rowconfigure(0, weight=1)
         self.stage.columnconfigure(0, weight=1)
+        self.drop_banner = DropBanner(main, self.theme)
         self.sidebar.lift()
 
     def build_sidebar(self, animate=False):
         """Expanded: icon, name and caption. Collapsed: icons only, names shown as tooltips."""
         pad, expanded = self.theme.pad, self.sidebar_expanded
+        self._ensure_scaled_icons()
         # Each layout gets its own overlay window, so the old and new sidebars can slide over one another.
         old_overlay = self.sidebar if self.sidebar_inner is not None else None
         overlay = ttk.Frame(self, style='Sidebar.TFrame') if old_overlay is not None else self.sidebar
@@ -121,15 +184,15 @@ class LabStudio(tk.Tk):
         self._indicator_y, self._indicator_job = None, None
         top = ttk.Frame(inner, style='Sidebar.TFrame', padding=pad(20, 22, 12, 22) if expanded else pad(12, 18, 12, 18))
         top.pack(fill='x')
-        toggle = ttk.Button(top, image=self.theme.icon('side.collapse' if expanded else 'side.expand'), style='SideToggle.TButton',
-                            command=self.toggle_sidebar)
+        toggle = ttk.Button(top, width=0, image=self.theme.icon('side.collapse' if expanded else 'side.expand'),
+                            style='SideToggle.TButton', command=self.toggle_sidebar)
         Tooltip(toggle, T('收起侧栏') if expanded else T('展开侧栏'))
         if expanded:
-            toggle.pack(side='right', anchor='n')
+            toggle.pack(side='right', anchor='n', padx=(pad(8)[0], 0))
             if 'brand' in self.icons:
                 ttk.Label(top, image=self.icons['brand'], style='Brand.TLabel').pack(side='left', padx=pad(0, 10))
             names = ttk.Frame(top, style='Sidebar.TFrame')
-            names.pack(side='left')
+            names.pack(side='left', fill='x', expand=True)
             ttk.Label(names, text=app_name(), style='Brand.TLabel').pack(anchor='w')
             subtitle = 'Lab Plot Toolbox' if get_language() == 'zh' else 'TEM · XRD · UV-Vis · NMR'
             ttk.Label(names, text=f'{subtitle}  {APP_VERSION}', style='SidebarMuted.TLabel').pack(anchor='w')
@@ -138,19 +201,15 @@ class LabStudio(tk.Tk):
             if 'brand' in self.icons:
                 ttk.Label(top, image=self.icons['brand'], style='Brand.TLabel').pack(pady=pad(0, 12))
             toggle.pack()
-        icon_size = self.theme.px(26)
         for key, label, caption, _, _ in TOOLS:
-            icon = ASSETS / f'{key}.png'
-            if icon.is_file() and key not in self.icons:
-                self.icons[key] = ImageTk.PhotoImage(Image.open(icon).convert('RGBA').resize((icon_size, icon_size), Image.Resampling.LANCZOS))
             if expanded:
-                button = ttk.Button(inner, text=f'  {label}\n  {T(caption)}', image=self.icons.get(key), compound='left',
-                                    style='Nav.TButton', command=lambda k=key: self.show(k))
+                button = ttk.Button(inner, text=f'  {label}\n  {T(caption)}', width=0, image=self.icons.get(key),
+                                    compound='left', style='Nav.TButton', command=lambda k=key: self.show(k))
             else:
-                button = ttk.Button(inner, image=self.icons.get(key), style='NavIcon.TButton', command=lambda k=key: self.show(k))
+                button = ttk.Button(inner, width=0, image=self.icons.get(key), style='NavIcon.TButton',
+                                    command=lambda k=key: self.show(k))
                 Tooltip(button, f'{label} · {T(caption)}')
             button.pack(fill='x', padx=pad(12) if expanded else pad(10), pady=pad(2))
-            # Place the accent bar once buttons have their real size (and after any resize).
             button.bind('<Configure>', lambda e: self._indicator_job is None and self.move_indicator(animate=False), add='+')
             self.nav_buttons[key] = button
         # Accent bar that glides to the selected tool.
@@ -169,8 +228,7 @@ class LabStudio(tk.Tk):
             self.sidebar = overlay
             overlay.place(x=0, y=0, relheight=1, width=width)
             overlay.lift()
-            # The one re-layout of the main area: done with painting suspended, then shown in a single pass.
-            main = getattr(self, 'main', None)  # absent while the window is first built
+            main = getattr(self, 'main', None)
             if main is None:
                 self.sidebar_space.configure(width=width)
             else:
@@ -185,9 +243,6 @@ class LabStudio(tk.Tk):
         if not animate or old_overlay is None or start == width:
             settle()
             return
-        # Slide, never resize: moving a window is a cheap blit (~3 ms a frame), while resizing it re-renders all of
-        # its contents (~50 ms a frame). Expanding slides the wide panel in over the icon rail; collapsing slides it
-        # out and uncovers the rail, which is already in place underneath.
         expanding = width > start
         mover, span = (overlay, width) if expanding else (old_overlay, start)
         if expanding:
@@ -202,7 +257,7 @@ class LabStudio(tk.Tk):
 
         def step():
             t = min(1.0, (time.perf_counter() - began) * 1000 / SIDEBAR_SLIDE_MS)
-            eased = 1 - (1 - t) ** 3  # ease-out cubic
+            eased = 1 - (1 - t) ** 3
             x = -span * (1 - eased) if expanding else -span * eased
             mover.place(x=round(x), y=0, relheight=1, width=span)
             if t < 1:
@@ -245,11 +300,22 @@ class LabStudio(tk.Tk):
 
         def step():
             t = min(1.0, (time.perf_counter() - began) * 1000 / NAV_GLIDE_MS)
-            self._indicator_y = start + (target - start) * (1 - (1 - t) ** 3)  # ease-out cubic
+            self._indicator_y = start + (target - start) * (1 - (1 - t) ** 3)
             if indicator.winfo_exists():
                 indicator.place(x=x, y=self._indicator_y, height=height)
             self._indicator_job = self.after(10, step) if t < 1 else None
         step()
+
+    def _instantiate_view(self, spec):
+        key, _, _, module_name, class_name = spec
+        view = getattr(importlib.import_module(module_name), class_name)(self.stage, self)
+        snap = self._restoring_snapshots.pop(key, None)
+        if snap is not None:
+            try:
+                state_sync.restore_view_state(key, view, snap)
+            except Exception:
+                traceback.print_exc()
+        return view
 
     def schedule_preload(self):
         """Build the other tools in the background after start-up, so the first switch to them is instant."""
@@ -263,14 +329,13 @@ class LabStudio(tk.Tk):
             if missing:
                 self._preload_job = self.after(600, self.preload_next)
             return
-        key, _, _, module_name, class_name = missing[0]
+        spec = missing[0]
         try:
-            view = getattr(importlib.import_module(module_name), class_name)(self.stage, self)
+            view = self._instantiate_view(spec)
         except Exception:
             traceback.print_exc()
             return
-        self.views[key] = view
-        # Lay it out behind the current view and leave it there: switching to it only raises it.
+        self.views[spec[0]] = view
         current = self.views.get(self.current)
         view.grid(row=0, column=0, sticky='nsew')
         if current is not None:
@@ -281,7 +346,7 @@ class LabStudio(tk.Tk):
 
     def toggle_sidebar(self):
         if self._sidebar_job is not None:
-            return  # ignore clicks while animating
+            return
         self.sidebar_expanded = not self.sidebar_expanded
         self.prefs.set('sidebar_expanded', self.sidebar_expanded)
         self.build_sidebar(animate=True)
@@ -312,13 +377,11 @@ class LabStudio(tk.Tk):
         if key == self.current:
             return
         first_time = key not in self.views
-        # A switch between shown tools paints at once. The very first page (and a tool built on demand) paints
-        # lazily instead: painting the whole new window synchronously would hold up its start-up work for seconds.
         switching = not first_time and self.views.get(self.current) is not None
         self.current = key
         self.highlight_nav(animate=False)
         if switching:
-            self.flush_paint(self.sidebar)  # the highlight moves before the (slower) page swap
+            self.flush_paint(self.sidebar)
         self.prefs.set('tool', key)
         if key not in self.views:
             spec = next(t for t in TOOLS if t[0] == key)
@@ -326,8 +389,7 @@ class LabStudio(tk.Tk):
             self.config(cursor='watch')
             self.update_idletasks()
             try:
-                module = importlib.import_module(spec[3])
-                self.views[key] = getattr(module, spec[4])(self.stage, self)
+                self.views[key] = self._instantiate_view(spec)
             except Exception as error:
                 self.config(cursor='')
                 traceback.print_exc()
@@ -345,8 +407,6 @@ class LabStudio(tk.Tk):
             self._swap_job = None
 
         def swap():
-            # Every tool stays mapped in the same grid cell and is brought to the front. Raising only repaints;
-            # unmapping and re-mapping also re-creates and lays out every child window, about twice as slow.
             self._swap_job = None
             if not view.winfo_manager():
                 view.grid(row=0, column=0, sticky='nsew')
@@ -355,26 +415,21 @@ class LabStudio(tk.Tk):
                 self.flush_paint(self.stage)
             refit = self._deferred.pop(view, None)
             if refit is not None:
-                refit()  # the window was resized while this tool was hidden
+                refit()
             if hasattr(view, 'on_show'):
                 view.on_show()
-        swap()  # at once: the highlight has already moved, and waiting only made the click feel slow
+        swap()
         if first_time:
             self.schedule_preload()
 
     @staticmethod
     def flush_paint(widget):
-        """Paint pending changes now instead of when Windows gets round to it.
-
-        Windows posts WM_PAINT at the lowest priority, so a newly shown page could stay blank for a few hundred
-        ms. RDW_UPDATENOW delivers it at once; Tk turns it into Expose events, and the idle pass draws them.
-        """
+        """Paint pending changes now instead of when Windows gets round to it."""
         import _tkinter
-        widget.update_idletasks()  # geometry first, so the paint covers the final layout
+        widget.update_idletasks()
         if sys.platform == 'win32':
             try:
                 import ctypes
-                # RDW_UPDATENOW | RDW_ALLCHILDREN
                 ctypes.windll.user32.RedrawWindow(int(widget.winfo_id()), None, None, 0x0100 | 0x0080)
             except Exception:
                 pass
@@ -383,10 +438,6 @@ class LabStudio(tk.Tk):
         widget.update_idletasks()
 
     def defer_if_hidden(self, view, callback):
-        """Tools behind the current one still get resize events. Their figure refit waits until they are shown.
-
-        Returns True when the call was deferred (the caller should return).
-        """
         current = self.views.get(self.current)
         if current is None or current is view:
             return False
@@ -395,7 +446,7 @@ class LabStudio(tk.Tk):
 
     @staticmethod
     def freeze(widget, frozen):
-        """Windows: suspend painting of a widget tree, then repaint it in one pass (no piece-by-piece drawing)."""
+        """Windows: suspend painting of a widget tree, then repaint it in one pass."""
         if sys.platform != 'win32':
             return
         try:
@@ -404,7 +455,6 @@ class LabStudio(tk.Tk):
             user32 = ctypes.windll.user32
             user32.SendMessageW(hwnd, 0x000B, 0 if frozen else 1, 0)  # WM_SETREDRAW
             if not frozen:
-                # RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW
                 user32.RedrawWindow(hwnd, None, None, 0x0001 | 0x0004 | 0x0080 | 0x0100)
         except Exception:
             pass
@@ -415,21 +465,81 @@ class LabStudio(tk.Tk):
             getattr(view, name)()
             return 'break'
 
+    def _shortcut_undo(self, event):
+        if event.widget is not None and event.widget.winfo_class() in ('TEntry', 'TSpinbox', 'Invalid.TEntry', 'Invalid.TSpinbox', 'Entry', 'Text'):
+            return
+        view = self.views.get(self.current)
+        if view is not None and hasattr(view, 'undo'):
+            view.undo()
+            return 'break'
+
+    def _shortcut_redo(self, event):
+        if event.widget is not None and event.widget.winfo_class() in ('TEntry', 'TSpinbox', 'Invalid.TEntry', 'Invalid.TSpinbox', 'Entry', 'Text'):
+            return
+        view = self.views.get(self.current)
+        if view is not None and hasattr(view, 'redo'):
+            view.redo()
+            return 'break'
+
+    # ---------- drag and drop ----------
+    def on_file_drag_state(self, active, x_root=None, y_root=None):
+        view = self.views.get(self.current)
+        prompt = None
+        if view is not None and hasattr(view, 'on_file_drag'):
+            prompt = view.on_file_drag(active, x_root, y_root)
+        if active:
+            self.drop_banner.show_prompt(prompt)
+        else:
+            self.drop_banner.hide_banner()
+
+    def _dispatch_view_drop(self, view, paths, x_root=None, y_root=None):
+        if view is None or not hasattr(view, 'handle_drop'):
+            return False
+        try:
+            return bool(view.handle_drop(paths, x_root=x_root, y_root=y_root))
+        except TypeError:
+            return bool(view.handle_drop(paths))
+
+    def on_file_drop(self, paths, x_root=None, y_root=None):
+        self.on_file_drag_state(False)
+        paths = [Path(p) for p in paths if p]
+        if not paths:
+            return
+        view = self.views.get(self.current)
+        if self._dispatch_view_drop(view, paths, x_root, y_root):
+            return
+        # Smart routing when dropped files belong unambiguously to another tool.
+        exts = {p.suffix.lower() for p in paths if p.is_file()}
+        has_dir = any(p.is_dir() for p in paths)
+        target = None
+        if exts and exts <= {'.tif', '.tiff'}:
+            target = 'tem'
+        elif exts and exts <= {'.cif', '.xy', '.pdf', '.asc'}:
+            target = 'xrd'
+        elif has_dir and any((p / 'acqus').is_file() or any(p.glob('*/acqus')) or any(p.glob('*/*/acqus')) for p in paths if p.is_dir()):
+            target = 'nmr'
+        if target and target != self.current:
+            self.show(target)
+            target_view = self.views.get(target)
+            if self._dispatch_view_drop(target_view, paths, x_root, y_root):
+                return
+        names = ', '.join(p.name for p in paths[:3]) + ('…' if len(paths) > 3 else '')
+        self.status(T('当前工具不支持拖入的文件格式：{names}').format(names=names), 'error')
+
     # ---------- language ----------
     def change_language(self, lang):
         if lang == get_language() or lang not in LANGUAGES:
             return
-        busy = any(getattr(v, 'files', None) or getattr(v, 'spectra', None) for v in self.views.values())
-        busy = busy or (self.views.get('xrd') is not None and self.views['xrd'].layers and not self.views['xrd'].layers_from_startup())
-        if busy and not messagebox.askyesno('Language / 语言', T('切换语言会重新载入界面，当前打开的文件和未保存的设置将被清空。继续吗？'), parent=self):
-            return
         self.prefs.set('language', lang)
         set_language(lang)
-        self.rebuild()
+        self.updates.refresh_language()
+        self.rebuild(preserve_state=True)
 
-    def rebuild(self):
-        """Recreate every widget so all text is drawn in the new language."""
+    def rebuild(self, preserve_state=True):
+        """Recreate every widget in the active language while preserving open data and settings."""
         tool = self.current
+        snapshots = state_sync.capture_all_views(self.views) if preserve_state else {}
+        self.tasks.cancel()
         for view in self.views.values():
             if hasattr(view, 'close'):
                 try:
@@ -444,12 +554,70 @@ class LabStudio(tk.Tk):
         for child in self.winfo_children():
             child.destroy()
         self.views, self.nav_buttons, self.current = {}, {}, None
+        self._restoring_snapshots = snapshots
         self.theme.listeners.clear()
         self.theme.set_language(get_language())
-        self.build()
         self.theme.apply()
+        self.build()
+        if sys.platform == 'darwin':
+            self.build_mac_menubar()
         self.title(app_name())
         self.show(tool or TOOLS[0][0])
+
+    def _emit_focus_event(self, virtual_event):
+        target = self.focus_get()
+        if target is not None:
+            target.event_generate(virtual_event)
+
+    def build_mac_menubar(self):
+        """Native macOS top screen menu bar plus Apple menu Settings (⌘,) and Quit (⌘Q) hooks."""
+        for cmd_name, callback in (('tk::mac::ShowPreferences', self.open_settings),
+                                   ('tk::mac::Quit', self.request_close)):
+            try:
+                self.createcommand(cmd_name, callback)
+            except tk.TclError:
+                pass
+        menubar = tk.Menu(self)
+        try:
+            apple = tk.Menu(menubar, name='apple', tearoff=False)
+            menubar.add_cascade(menu=apple)
+        except tk.TclError:
+            pass
+
+        file_menu = tk.Menu(menubar, tearoff=False)
+        file_menu.add_command(label=T('打开…'), accelerator='Command-O', command=lambda: self.shortcut('shortcut_open'))
+        file_menu.add_command(label=T('保存 / 导出…'), accelerator='Command-S', command=lambda: self.shortcut('shortcut_save'))
+        menubar.add_cascade(label=T('文件'), menu=file_menu)
+
+        edit_menu = tk.Menu(menubar, tearoff=False)
+        edit_menu.add_command(label=T('撤销'), accelerator='Command-Z',
+                              command=lambda: getattr(self.views.get(self.current), 'undo', lambda: None)())
+        edit_menu.add_command(label=T('重做'), accelerator='Shift-Command-Z',
+                              command=lambda: getattr(self.views.get(self.current), 'redo', lambda: None)())
+        edit_menu.add_separator()
+        for label, accel, virt in ((T('剪切'), 'Command-X', '<<Cut>>'), (T('复制'), 'Command-C', '<<Copy>>'),
+                                   (T('粘贴'), 'Command-V', '<<Paste>>'), (T('全选'), 'Command-A', '<<SelectAll>>')):
+            edit_menu.add_command(label=label, accelerator=accel, command=lambda v=virt: self._emit_focus_event(v))
+        menubar.add_cascade(label=T('编辑'), menu=edit_menu)
+
+        view_menu = tk.Menu(menubar, tearoff=False)
+        view_menu.add_command(label=T('刷新预览'), accelerator='Command-R', command=lambda: self.shortcut('shortcut_refresh'))
+        view_menu.add_command(label=T('切换侧边栏'), command=self.toggle_sidebar)
+        view_menu.add_separator()
+        for idx, (tool_key, label, *_) in enumerate(TOOLS, 1):
+            view_menu.add_command(label=label, accelerator=f'Command-{idx}', command=lambda k=tool_key: self.show(k))
+        menubar.add_cascade(label=T('视图'), menu=view_menu)
+
+        try:
+            win_menu = tk.Menu(menubar, name='window', tearoff=False)
+        except tk.TclError:
+            win_menu = tk.Menu(menubar, tearoff=False)
+        win_menu.add_command(label=T('最小化'), accelerator='Command-M', command=self.iconify)
+        win_menu.add_command(label=T('缩放窗口'), command=lambda: self.state('zoomed'))
+        menubar.add_cascade(label=T('窗口'), menu=win_menu)
+
+        self.configure(menu=menubar)
+        self._menubar = menubar
 
     # ---------- appearance ----------
     def set_theme(self, mode):
@@ -480,11 +648,7 @@ class LabStudio(tk.Tk):
         messagebox.showerror(app_name(), T('发生错误：\n{error}').format(error=value))
 
     def cancel_timers_of(self, widgets):
-        """Cancel Tk timers whose callbacks belong to widgets about to be destroyed.
-
-        Destroying a widget deletes its Python callbacks but not Tcl's pending timers; a later callback can reuse
-        the same command name, and the stale timer would then call that unrelated function.
-        """
+        """Cancel Tk timers whose callbacks belong to widgets about to be destroyed."""
         names, stack = set(), list(widgets)
         while stack:
             widget = stack.pop()
@@ -507,8 +671,18 @@ class LabStudio(tk.Tk):
                 self.after_cancel(job)
                 setattr(self, name, None)
 
+    def request_close(self):
+        if state_sync.has_unsaved_work(self.views):
+            if not messagebox.askyesno(T('退出确认'), T('当前有打开的数据或未导出的修改，确定要退出吗？'), parent=self):
+                return
+        self.close()
+
     def close(self):
         self.cancel_animations()
+        self.tasks.close()
+        if getattr(self, '_drop_cleanup', None) is not None:
+            self._drop_cleanup()
+            self._drop_cleanup = None
         self.updates.stop()
         for view in self.views.values():
             if hasattr(view, 'close'):

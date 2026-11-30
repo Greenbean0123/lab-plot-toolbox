@@ -1,4 +1,5 @@
 """XRD stacked patterns with reference cards. One layer list defines both content and plot order."""
+import csv
 import json
 import os
 import re
@@ -11,12 +12,17 @@ from tkinter import ttk, filedialog, messagebox, colorchooser
 
 import numpy as np
 from matplotlib.colors import to_hex
+from matplotlib.figure import Figure
+from PIL import ImageTk
 
+from . import xrd_core
 from .xrd_core import read_sample, read_card, make_figure, export_data, palette_colors
 from .phase import broaden, sample_peaks, scherrer_size, match
 from ..paths import DEMO_DATA, data_directory, legacy_xrd_directory
-from ..widgets import (ToolLayout, Segmented, Form, PlotToolbar, Dialog, section, hint, button_row,
-                       ask_string, figure_canvas, fit_figure)
+from ..theme import rounded
+from ..widgets import (ToolLayout, Segmented, Form, PlotToolbar, Dialog, EmptyState, DropZone, ColorSwatch,
+                       section, hint, button_row, ask_string, figure_canvas, fit_figure, mark_valid,
+                       bind_context_menu, bind_option_vertical)
 from ..i18n import T
 
 LABEL_DEFAULTS = {'font_size': 11, 'x_percent': 99.2, 'y_offset': 1.08, 'alignment': 'right'}
@@ -52,6 +58,19 @@ def discover(folder):
     return samples, cards
 
 
+def _classify_csv(path):
+    """Detect whether a dropped CSV is a reference card (2theta + intensity) or a sample pattern."""
+    try:
+        with open(path, encoding='utf-8-sig', newline='') as f:
+            header = {s.strip().lstrip('#').lower().replace(' ', '') for s in next(csv.reader(f), ())}
+        has_bkg = bool(header & {'bkg', 'background', 'bg'})
+        if not has_bkg and '2theta' in header and 'intensity' in header:
+            return 'card'
+    except OSError:
+        pass
+    return 'sample'
+
+
 def default_startup_folder(prefs):
     chosen = prefs.get('xrd_startup_folder')
     if chosen:
@@ -78,7 +97,7 @@ class LabelDialog(Dialog):
         form.entry(T('垂直偏移'), self.fields['y_offset'])
         form.choice(T('对齐'), self.fields['alignment'], [('left', T('左对齐')), ('center', T('居中')), ('right', T('右对齐'))])
         hint(self.body, T('水平位置：0 = 左边缘，100 = 右边缘。\n垂直偏移以归一化强度为单位，1 = 峰高。'), pady=(10, 0))
-        ttk.Button(self.extra_buttons, text=T('恢复默认'), command=self.reset).pack(side='left')
+        ttk.Button(self.extra_buttons, text=T('恢复默认'), width=0, command=self.reset).pack(side='left')
 
     def reset(self):
         for key, value in LABEL_DEFAULTS.items():
@@ -103,6 +122,8 @@ class XRDView(ttk.Frame):
         self.palette = list(self.prefs.get('xrd_palette', ['#0000dd', '#d1453b', '#1d9a5b', '#8a4fd0']))
         self.palette_index = 0
         self.vars = {}
+        self.field_widgets = {}
+        self.phase_widgets = {}
         self.rendered = {}
         self.canvas = None
         self._pending = None
@@ -126,33 +147,104 @@ class XRDView(ttk.Frame):
 
     # ---------- page: layers ----------
     def build_layers(self, page):
+        d, px = self.theme.d, self.theme.px
+        self._syncing_inspector = False
         body = section(page, T('图层（从上到下即出图顺序）'), first=True)
-        button_row(body, [(T('添加样品图谱…'), lambda: self.add('sample')), (T('添加标准卡片…'), lambda: self.add('card'))])
+
+        # Primary add / zone-drop buttons
+        add_row = ttk.Frame(body)
+        add_row.pack(fill='x', pady=(0, d(8)))
+        self.add_sample_btn = ttk.Button(add_row, text=T('添加样品图谱…'), width=0, style='Accent.TButton',
+                                         command=lambda: self.add('sample'))
+        self.add_sample_btn.grid(row=0, column=0, sticky='ew', padx=(0, d(6)))
+        self.add_card_btn = ttk.Button(add_row, text=T('添加标准卡片…'), width=0,
+                                       command=lambda: self.add('card'))
+        self.add_card_btn.grid(row=0, column=1, sticky='ew')
+        add_row.columnconfigure(0, weight=1, uniform='xrd_add')
+        add_row.columnconfigure(1, weight=1, uniform='xrd_add')
+
+        # Live layer counter + quick visibility links
+        meta_bar = ttk.Frame(body)
+        meta_bar.pack(fill='x', pady=(0, d(4)))
+        self.layer_count_var = tk.StringVar(self, value=T('暂无图层'))
+        ttk.Label(meta_bar, textvariable=self.layer_count_var, style='Hint.TLabel').pack(side='left')
+        self.vis_bar = ttk.Frame(meta_bar)
+        ttk.Button(self.vis_bar, text=T('全部显示'), width=0, style='Link.TButton',
+                   command=lambda: self.set_all_visible(True)).pack(side='left', padx=(0, d(8)))
+        ttk.Button(self.vis_bar, text=T('全部隐藏'), width=0, style='Link.TButton',
+                   command=lambda: self.set_all_visible(False)).pack(side='left', padx=(0, d(8)))
+        ttk.Button(self.vis_bar, text=T('清空'), width=0, style='Link.TButton',
+                   command=self.clear_layers).pack(side='left')
+
+        # Layer list + embedded empty DropZone overlay
         frame = ttk.Frame(body)
         frame.pack(fill='x')
-        px = self.theme.px
-        self.tree = ttk.Treeview(frame, columns=('vis', 'kind', 'name'), show=('tree', 'headings'), height=10, selectmode='browse')
-        self.tree.column('#0', width=px(38), minwidth=px(38), stretch=False, anchor='center')
-        for col, text, width, anchor, stretch in (('vis', T('显示'), 44, 'center', False), ('kind', T('类型'), 52, 'center', False),
+        self.tree_holder = frame
+        self.tree = ttk.Treeview(frame, columns=('vis', 'kind', 'name'), show=('tree', 'headings'), height=8, selectmode='browse')
+        self.tree.column('#0', width=px(40), minwidth=px(38), stretch=False, anchor='center')
+        for col, text, width, anchor, stretch in (('vis', T('显示'), 54, 'center', False), ('kind', T('类型'), 58, 'center', False),
                                                   ('name', T('名称'), 200, 'w', True)):
             self.tree.heading(col, text=text, anchor=anchor)
-            self.tree.column(col, width=px(width), minwidth=px(width if not stretch else 80), anchor=anchor, stretch=stretch)
+            self.tree.column(col, width=px(width), minwidth=px(50 if col == 'vis' else width if not stretch else 80), anchor=anchor, stretch=stretch)
         scroll = ttk.Scrollbar(frame, orient='vertical', command=self.tree.yview)
         self.tree.configure(yscrollcommand=scroll.set)
         self.tree.pack(side='left', fill='x', expand=True)
         scroll.pack(side='right', fill='y')
+        self.layers_dropzone = DropZone(
+            frame, self.theme,
+            T('将样品图谱 (CSV / TXT / DAT) 或标准卡片 (PDF / CIF / XY) 拖入此处'),
+            T('也可点击上方按钮选择文件'),
+            command=lambda: self.add('sample'), height=150)
+        self.layers_dropzone.place(relx=0, rely=0, relwidth=1, relheight=1)
+
+        self.tree.bind('<<TreeviewSelect>>', lambda e: self._sync_layer_inspector())
         self.tree.bind('<ButtonPress-1>', self.drag_start)
         self.tree.bind('<B1-Motion>', self.drag_motion)
         self.tree.bind('<ButtonRelease-1>', self.drag_end)
-        self.tree.bind('<Double-1>', lambda e: self.rename() if self.tree.identify_column(e.x) == '#3' else None)
+        self.tree.bind('<Motion>', self._tree_hover)
+        self.tree.bind('<Leave>', lambda e: self.tree.configure(cursor=''))
+        self.tree.bind('<Double-1>', self._tree_double_click)
+        bind_context_menu(self.tree, self._show_layer_menu)
         self.tree.bind('<Delete>', lambda e: self.remove())
-        self.tree.bind('<Alt-Up>', lambda e: self.move(-1))
-        self.tree.bind('<Alt-Down>', lambda e: self.move(1))
-        button_row(body, [(T('上移'), lambda: self.move(-1)), (T('下移'), lambda: self.move(1)), (T('删除'), self.remove)], pady=(8, 0))
-        button_row(body, [(T('重命名'), self.rename), (T('标签样式…'), self.edit_label), (T('曲线颜色…'), self.pick_color)], pady=(6, 0))
-        button_row(body, [(T('全部显示'), lambda: self.set_all_visible(True)), (T('全部隐藏'), lambda: self.set_all_visible(False))], pady=(6, 0))
-        hint(body, T('拖动行可调整顺序；点击「显示」列切换显隐，隐藏的图层不会导出；双击名称可重命名。'
-                   '样品图谱 CSV 需含 2theta、Yobs、Bkg 列，按 (obs − bkg) / max 归一化。'))
+        self.tree.bind('<BackSpace>', lambda e: self.remove())
+        bind_option_vertical(self.tree, self.move)
+
+        # Compact selection-aware reorder row
+        order_row = ttk.Frame(body)
+        order_row.pack(fill='x', pady=(d(8), 0))
+        self.up_btn = ttk.Button(order_row, text=' ' + T('上移'), image=self.theme.icon('up'), compound='left',
+                                 width=0, style='Compact.TButton', command=lambda: self.move(-1))
+        self.down_btn = ttk.Button(order_row, text=' ' + T('下移'), image=self.theme.icon('down'), compound='left',
+                                   width=0, style='Compact.TButton', command=lambda: self.move(1))
+        self.del_btn = ttk.Button(order_row, text=' ' + T('删除'), image=self.theme.icon('trash'), compound='left',
+                                  width=0, style='Compact.TButton', command=self.remove)
+        for col_idx, btn in enumerate((self.up_btn, self.down_btn, self.del_btn)):
+            btn.grid(row=0, column=col_idx, sticky='ew', padx=(0 if col_idx == 0 else d(6), 0))
+            order_row.columnconfigure(col_idx, weight=1, uniform='xrd_order')
+
+        # Selected layer inline style inspector
+        ttk.Separator(body, orient='horizontal').pack(fill='x', pady=(d(10), d(8)))
+        sel_head = ttk.Frame(body)
+        sel_head.pack(fill='x', pady=(0, d(6)))
+        ttk.Label(sel_head, text=T('选中图层样式'), style='Muted.TLabel').pack(side='left')
+        self.sel_layer_var = tk.StringVar(self, value=T('暂无图层'))
+        ttk.Label(sel_head, textvariable=self.sel_layer_var, style='Hint.TLabel').pack(side='right')
+
+        style_row = ttk.Frame(body)
+        style_row.pack(fill='x')
+        self.sel_color_var = tk.StringVar(self, value='')
+        self.sel_color_var.trace_add('write', self._on_inspector_color_picked)
+        self.sel_color_swatch = ColorSwatch(style_row, self.theme, self.sel_color_var, T('曲线颜色…'), size=28)
+        self.sel_color_swatch.grid(row=0, column=0, padx=(0, d(6)))
+        self.color_btn = ttk.Button(style_row, text=T('曲线颜色…'), width=0, style='Compact.TButton', command=self.pick_color)
+        self.rename_btn = ttk.Button(style_row, text=T('重命名'), width=0, style='Compact.TButton', command=self.rename)
+        self.label_btn = ttk.Button(style_row, text=T('标签样式…'), width=0, style='Compact.TButton', command=self.edit_label)
+        for col_idx, btn in enumerate((self.color_btn, self.rename_btn, self.label_btn), 1):
+            btn.grid(row=0, column=col_idx, sticky='ew', padx=(0 if col_idx == 1 else d(6), 0))
+            style_row.columnconfigure(col_idx, weight=1, uniform='xrd_style')
+
+        hint(body, T('拖动行调整顺序；单击左侧色块改色，单击「显示」切换显隐，双击名称重命名，右键打开菜单。支持含或不含背景列 (Bkg) 的双列/三列数据。'))
+        self._sync_layer_inspector()
 
     # ---------- page: layout ----------
     def var(self, key, default):
@@ -164,15 +256,16 @@ class XRDView(ttk.Frame):
     def build_layout(self, page):
         body = section(page, T('坐标范围'), first=True)
         form = Form(body, self.theme, label_width=12)
-        form.pair(T('2θ 范围 (°)'), self.var('xmin', '10'), self.var('xmax', '90'))
-        form.entry(T('堆叠间距'), self.var('spacing', '1.35'))
-        form.entry(T('X 射线波长 (Å)'), self.var('wavelength', '1.54059'))
+        pair = form.pair(T('2θ 范围 (°)'), self.var('xmin', '10'), self.var('xmax', '90'))
+        self.field_widgets['xmin'], self.field_widgets['xmax'] = pair.entries
+        self.field_widgets['spacing'] = form.entry(T('堆叠间距'), self.var('spacing', '1.35'))
+        self.field_widgets['wavelength'] = form.entry(T('X 射线波长 (Å)'), self.var('wavelength', '1.54059'))
         hint(body, T('堆叠间距 ≥ 1.05。波长用于由 CIF 计算峰位和谢乐公式（默认 Cu Kα1）。'))
         body = section(page, T('图片尺寸'))
         form = Form(body, self.theme, label_width=12)
-        form.entry(T('宽度 (cm)'), self.var('width_cm', '34.29'))
-        form.entry(T('高度 (cm)'), self.var('height_cm', ''))
-        form.entry(T('PNG 分辨率 (DPI)'), self.var('dpi', '400'))
+        self.field_widgets['width_cm'] = form.entry(T('宽度 (cm)'), self.var('width_cm', '34.29'))
+        self.field_widgets['height_cm'] = form.entry(T('高度 (cm)'), self.var('height_cm', ''))
+        self.field_widgets['dpi'] = form.entry(T('PNG 分辨率 (DPI)'), self.var('dpi', '400'))
         hint(body, T('高度留空 = 按图层数自动计算。预览按导出比例缩放，与窗口大小无关。'))
         body = section(page, T('文字'))
         form = Form(body, self.theme, label_width=12)
@@ -185,7 +278,7 @@ class XRDView(ttk.Frame):
         body = section(page, T('默认曲线颜色'), first=True)
         form = Form(body, self.theme, label_width=10)
         form.color(T('全局颜色'), self.var('color', '#0000dd'), T('全局曲线颜色'))
-        ttk.Button(body, text=T('所有图谱改用全局颜色'), command=self.use_global_color).pack(fill='x', pady=(6, 0))
+        ttk.Button(body, text=T('所有图谱改用全局颜色'), width=0, command=self.use_global_color).pack(fill='x', pady=(6, 0))
         hint(body, T('未单独设色的样品图谱使用全局颜色；参考卡片固定为黑色。'))
         body = section(page, T('自定义调色板'))
         self.palette_canvas = tk.Canvas(body, height=self.theme.px(34), highlightthickness=0, cursor='hand2')
@@ -195,13 +288,13 @@ class XRDView(ttk.Frame):
         self.palette_canvas.bind('<Double-1>', lambda e: self.palette_edit())
         button_row(body, [(T('添加'), self.palette_add), (T('修改'), self.palette_edit), (T('删除'), self.palette_remove),
                           ('◀', lambda: self.palette_move(-1)), ('▶', lambda: self.palette_move(1))])
-        ttk.Button(body, text=T('按顺序应用到所有样品图谱'), style='Accent.TButton', command=self.apply_palette).pack(fill='x', pady=(4, 0))
+        ttk.Button(body, text=T('按顺序应用到所有样品图谱'), width=0, style='Accent.TButton', command=self.apply_palette).pack(fill='x', pady=(4, 0))
         hint(body, T('单击色块选中，双击修改。颜色按图层顺序循环分配给样品图谱。'))
         body = section(page, T('线宽 (pt)'))
         form = Form(body, self.theme, label_width=12)
         for key, caption, default in (('pattern_linewidth', T('样品曲线'), '0.85'), ('card_linewidth', T('卡片峰线 / 曲线'), '0.85'),
                                       ('reference_baseline_linewidth', T('卡片基线'), '0.45'), ('frame_linewidth', T('坐标框'), '1.0')):
-            form.spin(caption, self.var(key, default), 0, 10, 0.05)
+            self.field_widgets[key] = form.spin(caption, self.var(key, default), 0, 10, 0.05)
         hint(body, T('0 表示隐藏对应线条。对预览和所有导出都生效。'))
 
     # ---------- page: startup data ----------
@@ -212,11 +305,11 @@ class XRDView(ttk.Frame):
         label.pack(fill='x')
         label.bind('<Configure>', lambda e: label.configure(wraplength=max(120, e.width - 4)))
         button_row(body, [(T('打开文件夹'), self.open_folder), (T('更换文件夹…'), self.choose_folder)], pady=(10, 0))
-        ttk.Button(body, text=T('重新加载此文件夹'), command=self.reload_defaults).pack(fill='x', pady=(6, 0))
+        ttk.Button(body, text=T('重新加载此文件夹'), width=0, command=self.reload_defaults).pack(fill='x', pady=(6, 0))
         hint(body, T('patterns 子文件夹放样品 CSV，references 子文件夹放 PDF / CIF / XY / CSV 卡片；'
                    '直接放在文件夹根目录也可以。首次打开 XRD 工具时自动加载。'))
         body = section(page, T('示例'))
-        ttk.Button(body, text=T('加载示例数据（合成数据）'), command=self.load_demo).pack(fill='x')
+        ttk.Button(body, text=T('加载示例数据（合成数据）'), width=0, command=self.load_demo).pack(fill='x')
 
     # ---------- preview ----------
     def build_preview(self, parent):
@@ -225,16 +318,24 @@ class XRDView(ttk.Frame):
         self.info = tk.StringVar(self, value='')
         ttk.Label(top, textvariable=self.info, style='Preview.TLabel').pack(side='left')
         self.toolbar_holder = ttk.Frame(parent, style='Preview.TFrame')
-        self.toolbar_holder.pack(side='bottom', fill='x', padx=self.theme.px(14), pady=self.theme.pad(0, 10))
         self.stage = ttk.Frame(parent, style='Preview.TFrame')
         self.stage.pack(fill='both', expand=True, padx=self.theme.px(16), pady=self.theme.px(12))
+        self.figure = Figure(figsize=(8, 4.5), dpi=100, facecolor='white')
+        self.canvas = figure_canvas(self.figure, self.stage)
+        self.toolbar = PlotToolbar(self.toolbar_holder, self.theme, self.canvas)
+        self.toolbar.pack(fill='x')
         self._fit_job = None
         self.stage.bind('<Configure>', lambda e: self.schedule_fit())
-        self.empty = ttk.Label(self.stage, text=T('添加样品图谱或标准卡片后在此预览'), style='PreviewEmpty.TLabel')
+        self.empty = EmptyState(
+            self.stage, self.theme, T('添加样品图谱或标准卡片后在此预览'),
+            actions=[(T('添加样品图谱…'), lambda: self.add('sample'), True),
+                     (T('加载示例数据（合成数据）'), self.load_demo, False)],
+            icon=getattr(self.app, '_icon_sources', {}).get('xrd'))
         self.empty.place(relx=.5, rely=.5, anchor='center')
 
     def paint(self):
         self.palette_canvas.configure(background=self.theme.c['surface'])
+        self.palette_canvas.configure(height=self.theme.px(34))
         self.draw_palette()
         self.refresh_tree()
 
@@ -251,25 +352,115 @@ class XRDView(ttk.Frame):
             select = chosen[0] if chosen else None
         self.tree.delete(*self.tree.get_children())
         c = self.theme.c
+        global_color = self.vars['color'].get() if 'color' in self.vars else '#0000dd'
         for layer in self.layers:
             iid = layer['id']
             if layer['kind'] == 'sample':
-                color = layer['color'] or self.vars['color'].get()
+                color = layer['color'] or global_color
             else:
                 color = c['text']
             try:
                 self.winfo_rgb(color)
             except tk.TclError:
                 color = c['text']
-            # The chip shows the true curve color (cards plot in black) on a contrasting ring; text stays readable.
-            chip = self.theme.color_chip(color if layer['kind'] == 'sample' else '#000000', faded=not layer['visible'])
+            chip = self.theme.color_chip(color if layer['kind'] == 'sample' else '#000000',
+                                         faded=not layer['visible'], kind=layer['kind'])
             self.tree.insert('', 'end', iid=iid, tags=(iid,), image=chip, values=(
                 '●' if layer['visible'] else '○', T('图谱') if layer['kind'] == 'sample' else T('卡片'), layer['label']))
             self.tree.tag_configure(iid, foreground=c['text'] if layer['visible'] else c['faint'])
         if select and self.tree.exists(select):
             self.tree.selection_set(select)
             self.tree.see(select)
+        if self.layers:
+            self.layers_dropzone.place_forget()
+            if not self.vis_bar.winfo_ismapped():
+                self.vis_bar.pack(side='right')
+            n_s = sum(1 for l in self.layers if l['kind'] == 'sample')
+            n_c = len(self.layers) - n_s
+            self.layer_count_var.set(T('共 {n} 层（{s} 条图谱 · {c} 张卡片）').format(n=len(self.layers), s=n_s, c=n_c))
+        else:
+            self.vis_bar.pack_forget()
+            self.layer_count_var.set(T('暂无图层'))
+            self.layers_dropzone.place(relx=0, rely=0, relwidth=1, relheight=1)
+            tk.Misc.lift(self.layers_dropzone)
+        self._sync_layer_inspector()
         self.refresh_sample_box()
+
+    def _sync_layer_inspector(self):
+        if not hasattr(self, 'up_btn'):
+            return
+        idx = self.selected()
+        layer = self.layers[idx] if idx is not None else None
+        self.up_btn.state(['!disabled'] if idx is not None and idx > 0 else ['disabled'])
+        self.down_btn.state(['!disabled'] if idx is not None and idx < len(self.layers) - 1 else ['disabled'])
+        self.del_btn.state(['!disabled'] if idx is not None else ['disabled'])
+        self.rename_btn.state(['!disabled'] if layer is not None else ['disabled'])
+        self.label_btn.state(['!disabled'] if layer is not None else ['disabled'])
+        is_sample = layer is not None and layer['kind'] == 'sample'
+        self.color_btn.state(['!disabled'] if is_sample else ['disabled'])
+        self._syncing_inspector = True
+        try:
+            if layer is None:
+                self.sel_layer_var.set(T('暂无图层') if not self.layers else '—')
+                self.sel_color_var.set('')
+                self.sel_color_swatch.set_enabled(False)
+            elif is_sample:
+                fallback = self.vars['color'].get() if 'color' in self.vars else '#0000dd'
+                lbl = layer['label']
+                self.sel_layer_var.set(lbl if len(lbl) <= 24 else lbl[:23] + '…')
+                self.sel_color_var.set(layer['color'] or fallback)
+                self.sel_color_swatch.set_enabled(True)
+            else:
+                self.sel_layer_var.set(T('参考卡片固定为黑色'))
+                self.sel_color_var.set('')
+                self.sel_color_swatch.set_enabled(False)
+        finally:
+            self._syncing_inspector = False
+
+    def _on_inspector_color_picked(self, *_):
+        if self._syncing_inspector:
+            return
+        idx = self.selected()
+        chosen = self.sel_color_var.get().strip()
+        if idx is None or not chosen or self.layers[idx]['kind'] != 'sample':
+            return
+        self.layers[idx]['color'] = chosen
+        self.refresh_tree(self.layers[idx]['id'])
+        self.draw(quiet=True)
+        if self.theme.contrast(chosen) < 1.6:
+            self.app.status(T('这个颜色在白色背景的图上很难看清，建议选深一点的颜色。'), 'error', timeout=12000)
+
+    def clear_layers(self):
+        if not self.layers:
+            return
+        if messagebox.askyesno(T('清空图层'), T('确定清空当前所有图层吗？'), parent=self.winfo_toplevel()):
+            self.layers = []
+            self.refresh_tree()
+            self.draw(quiet=True)
+
+    def _widget_contains(self, widget, x_root, y_root):
+        if widget is None or x_root is None or y_root is None or not widget.winfo_ismapped():
+            return False
+        wx, wy = widget.winfo_rootx(), widget.winfo_rooty()
+        return wx <= x_root <= wx + widget.winfo_width() and wy <= y_root <= wy + widget.winfo_height()
+
+    def _drop_target_kind(self, x_root, y_root):
+        if self._widget_contains(getattr(self, 'add_sample_btn', None), x_root, y_root):
+            return 'sample'
+        if self._widget_contains(getattr(self, 'add_card_btn', None), x_root, y_root):
+            return 'card'
+        return None
+
+    def on_file_drag(self, active, x_root=None, y_root=None):
+        if not hasattr(self, 'layers_dropzone'):
+            return None
+        if not active:
+            self.layers_dropzone.set_drag_active(False)
+            return None
+        zone = self._drop_target_kind(x_root, y_root)
+        prompt = T('松开导入为样品图谱') if zone == 'sample' else (T('松开导入为标准卡片') if zone == 'card' else None)
+        self.layers_dropzone.set_drag_active(True, prompt=prompt)
+        return prompt
 
     def selected(self):
         chosen = self.tree.selection()
@@ -281,13 +472,66 @@ class XRDView(ttk.Frame):
         return dict(id=uuid.uuid4().hex, kind=kind, path=str(path), label=label, color=None, style={}, visible=True)
 
     def add(self, kind):
-        types = [(T('XRD 图谱 CSV'), '*.csv')] if kind == 'sample' else [(T('标准卡片'), '*.pdf *.csv *.cif *.xy')]
+        types = ([(T('XRD 图谱 (CSV / TXT / DAT / XY)'), '*.csv *.txt *.dat *.xy *.asc'), (T('所有文件'), '*.*')]
+                 if kind == 'sample' else [(T('标准卡片'), '*.pdf *.csv *.cif *.xy'), (T('所有文件'), '*.*')])
         paths = filedialog.askopenfilenames(title=T('添加样品图谱') if kind == 'sample' else T('添加标准卡片'),
                                             initialdir=str(self.startup_folder) if self.startup_folder.is_dir() else None,
                                             filetypes=types)
         self.add_paths(kind, paths)
 
-    def add_paths(self, kind, paths):
+    def _classify_dropped_file(self, path, forced_kind=None):
+        ext = path.suffix.lower()
+        if forced_kind == 'sample' and ext in ('.csv', '.txt', '.dat', '.xy', '.asc'):
+            return 'sample'
+        if forced_kind == 'card' and ext in ('.pdf', '.cif', '.xy', '.csv'):
+            return 'card'
+        classifier = getattr(xrd_core, 'classify_xrd_file', None)
+        if classifier is not None:
+            return classifier(path)
+        if ext in ('.pdf', '.cif', '.xy'):
+            return 'card'
+        if ext == '.csv':
+            return _classify_csv(path)
+        if ext in ('.txt', '.dat', '.asc') and path.name.lower() != 'readme.txt':
+            return 'sample'
+        return None
+
+    def handle_drop(self, paths, x_root=None, y_root=None):
+        forced_kind = self._drop_target_kind(x_root, y_root)
+        sample_paths, card_paths = [], []
+        for p in paths:
+            p = Path(p)
+            if p.is_dir():
+                s, c = discover(p)
+                if not s and not c:
+                    for child in sorted(p.iterdir(), key=lambda x: x.name.casefold()):
+                        if child.is_file():
+                            kind = self._classify_dropped_file(child, forced_kind)
+                            if kind == 'sample':
+                                s.append(child)
+                            elif kind == 'card':
+                                c.append(child)
+                sample_paths.extend(s)
+                card_paths.extend(c)
+            elif p.is_file():
+                kind = self._classify_dropped_file(p, forced_kind)
+                if kind == 'sample':
+                    sample_paths.append(p)
+                elif kind == 'card':
+                    card_paths.append(p)
+        if not sample_paths and not card_paths:
+            return False
+        before_count = len(self.layers)
+        if sample_paths:
+            self.add_paths('sample', [str(p) for p in sample_paths], redraw=not card_paths)
+        if card_paths:
+            self.add_paths('card', [str(p) for p in card_paths], redraw=True)
+        added_total = len(self.layers) - before_count
+        if added_total > 0 and sample_paths and card_paths:
+            self.app.status(T('已添加 {n} 个文件').format(n=added_total), 'ok')
+        return True
+
+    def add_paths(self, kind, paths, redraw=True):
         errors, added = [], None
         self.app.status(T('正在读取文件…'), 'busy', timeout=None)
         for path in paths:
@@ -298,7 +542,6 @@ class XRDView(ttk.Frame):
                     read_sample(path)
                     label = Path(path).stem
                 layer = self.new_layer(kind, path, label)
-                # New patterns go above the reference cards; new cards go to the bottom.
                 if kind == 'sample':
                     index = next((i for i, l in enumerate(self.layers) if l['kind'] == 'card'), len(self.layers))
                     self.layers.insert(index, layer)
@@ -315,7 +558,7 @@ class XRDView(ttk.Frame):
             self.app.status(T('已添加 {n} 个文件').format(n=len(paths)), 'ok')
         else:
             self.app.status(T('就绪'), timeout=None)
-        if paths:
+        if paths and redraw:
             self.draw(quiet=True)
 
     def remove(self):
@@ -388,18 +631,77 @@ class XRDView(ttk.Frame):
         self.refresh_tree()
         self.draw(quiet=True)
 
-    # Drag rows to reorder; a click on the visibility column toggles instead.
+    def _tree_hover(self, event):
+        if self._drag:
+            return
+        row = self.tree.identify_row(event.y)
+        col = self.tree.identify_column(event.x)
+        if not row:
+            self.tree.configure(cursor='')
+            return
+        layer = next((l for l in self.layers if l['id'] == row), None)
+        clickable = col == '#1' or (col == '#0' and layer is not None and layer['kind'] == 'sample')
+        self.tree.configure(cursor='hand2' if clickable else '')
+
+    def _tree_double_click(self, event):
+        col = self.tree.identify_column(event.x)
+        if col == '#3':
+            self.rename()
+        elif col == '#2':
+            self.edit_label()
+
+    def _show_layer_menu(self, event):
+        row = self.tree.identify_row(event.y)
+        if not row:
+            return
+        self.tree.selection_set(row)
+        self._sync_layer_inspector()
+        idx = self.selected()
+        if idx is None:
+            return
+        layer = self.layers[idx]
+        c = self.theme.c
+        menu = tk.Menu(self, tearoff=False, background=c['surface'], foreground=c['text'],
+                       activebackground=c['accent_soft'], activeforeground=c['text'],
+                       font=self.theme.fonts['body'], relief='solid', borderwidth=1)
+        menu.add_command(label=T('显示 / 隐藏'), command=lambda: self._toggle_layer_visible(row))
+        menu.add_command(label=T('重命名'), command=self.rename)
+        menu.add_command(label=T('曲线颜色…'), command=self.pick_color,
+                         state='normal' if layer['kind'] == 'sample' else 'disabled')
+        menu.add_command(label=T('标签样式…'), command=self.edit_label)
+        menu.add_separator()
+        menu.add_command(label=T('上移'), command=lambda: self.move(-1), state='normal' if idx > 0 else 'disabled')
+        menu.add_command(label=T('下移'), command=lambda: self.move(1),
+                         state='normal' if idx < len(self.layers) - 1 else 'disabled')
+        menu.add_command(label=T('删除'), command=self.remove)
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
+    def _toggle_layer_visible(self, row):
+        layer = next((l for l in self.layers if l['id'] == row), None)
+        if layer is not None:
+            layer['visible'] = not layer['visible']
+            self.refresh_tree(row)
+            self.draw(quiet=True)
+
     def drag_start(self, event):
         row = self.tree.identify_row(event.y)
         self._drag = None
         if not row:
             return
-        if self.tree.identify_column(event.x) == '#1':
-            layer = next(l for l in self.layers if l['id'] == row)
-            layer['visible'] = not layer['visible']
-            self.refresh_tree(row)
-            self.draw(quiet=True)
+        col = self.tree.identify_column(event.x)
+        if col == '#1':
+            self._toggle_layer_visible(row)
             return 'break'
+        if col == '#0':
+            layer = next((l for l in self.layers if l['id'] == row), None)
+            if layer is not None and layer['kind'] == 'sample':
+                self.tree.selection_set(row)
+                self._sync_layer_inspector()
+                self.after_idle(self.pick_color)
+                return 'break'
         self._drag = row
 
     def drag_motion(self, event):
@@ -424,21 +726,30 @@ class XRDView(ttk.Frame):
     # ---------- palette ----------
     def draw_palette(self):
         canvas = self.palette_canvas
+        if not canvas.winfo_exists():
+            return
         canvas.delete('all')
+        self._palette_photos = []
         width = max(1, canvas.winfo_width())
         height = max(1, canvas.winfo_height())
         c = self.theme.c
         if not self.palette:
             canvas.create_text(width / 2, height / 2, text=T('调色板为空，点击添加'), fill=c['muted'], font=self.theme.fonts['small'])
             return
+        if width < 10 or height < 10:
+            return
         n = len(self.palette)
-        gap = self.theme.px(4)
-        w = (width - gap * (n - 1)) / n
+        gap = self.theme.px(5)
+        w = max(self.theme.px(12), round((width - gap * (n - 1)) / n))
+        ch = max(8, height - 4)
         for i, color in enumerate(self.palette):
-            x0 = i * (w + gap)
+            x0 = round(i * (width - w) / max(1, n - 1)) if n > 1 else 0
             selected = i == self.palette_index
-            canvas.create_rectangle(x0 + 1, 3, x0 + w - 1, height - 3, fill=color,
-                                    outline=c['text'] if selected else c['border'], width=2 if selected else 1)
+            outline = c['accent'] if selected else c['strong_border']
+            im = rounded((w, ch), self.theme.d(6), color, outline, self.theme.d(2 if selected else 1))
+            ph = ImageTk.PhotoImage(im, master=canvas)
+            self._palette_photos.append(ph)
+            canvas.create_image(x0, 2, anchor='nw', image=ph)
 
     def palette_click(self, event):
         if not self.palette:
@@ -539,8 +850,8 @@ class XRDView(ttk.Frame):
                 try:
                     if kind == 'sample':
                         read_sample(path)
-                        match = re.search(r'\d+C', path.stem) if shorten_labels else None
-                        label = match.group() if match else path.stem
+                        m = re.search(r'\d+C', path.stem) if shorten_labels else None
+                        label = m.group() if m else path.stem
                     else:
                         label = read_card(path)['label']
                     self.layers.append(self.new_layer(kind, path, label))
@@ -575,7 +886,7 @@ class XRDView(ttk.Frame):
             var = tk.StringVar(self, value=default)
             var.trace_add('write', lambda *a: self.schedule() if self.broaden_on.get() else None)
             self.phase_vars[key] = var
-            form.entry(caption, var)
+            self.phase_widgets[key] = form.entry(caption, var)
         hint(body, T('按 β = Kλ / (L·cosθ) 把每条卡片峰展宽成伪 Voigt 峰形，可直接与纳米晶的宽峰对比。'
                      '波长取「版式」页的 X 射线波长；XY 曲线卡片不变。'))
         body = section(page, T('物相匹配'))
@@ -585,10 +896,10 @@ class XRDView(ttk.Frame):
         for key, caption, default in (('tolerance', T('峰位容差 ± (°)'), '0.3'), ('prominence', T('寻峰阈值 (0–1)'), '0.05'),
                                       ('instrument', T('仪器展宽 (°)'), '0')):
             self.phase_vars[key] = tk.StringVar(self, value=default)
-            form.entry(caption, self.phase_vars[key])
+            self.phase_widgets[key] = form.entry(caption, self.phase_vars[key])
         self.mark_peaks = tk.BooleanVar(self, value=True)
         form.check(T('在预览中标出峰的归属（不进入导出图）'), self.mark_peaks, lambda: self.draw(quiet=True))
-        ttk.Button(body, text=T('匹配所有显示的卡片'), style='Accent.TButton', command=self.run_match).pack(fill='x', pady=(8, 0))
+        ttk.Button(body, text=T('匹配所有显示的卡片'), width=0, style='Accent.TButton', command=self.run_match).pack(fill='x', pady=(8, 0))
         hint(body, T('用样品图谱中找到的峰，与每张显示中的卡片比对：「命中」= 卡片强峰在样品中被找到的比例（按强度加权），'
                      '「解释」= 样品峰被该卡片解释的比例（按峰高加权），匹配度为二者的几何平均。'))
         body = section(page, T('匹配结果'))
@@ -601,7 +912,7 @@ class XRDView(ttk.Frame):
                                           ('found', T('命中'), 56, False), ('explained', T('解释'), 74, False),
                                           ('shift', T('偏移 (°)'), 64, False)):
             self.phase_tree.heading(col, text=text, anchor='w' if col == 'phase' else 'center')
-            self.phase_tree.column(col, width=px(width), minwidth=px(min(width, 50)), stretch=stretch,
+            self.phase_tree.column(col, width=px(width), minwidth=px(min(width, 46)), stretch=stretch,
                                    anchor='w' if col == 'phase' else 'center')
         self.phase_tree.pack(fill='x')
         self.match_summary = tk.StringVar(self, value=T('尚未匹配'))
@@ -614,19 +925,26 @@ class XRDView(ttk.Frame):
         for col, text, width, stretch in (('tt', '2θ (°)', 58, False), ('fwhm', 'FWHM (°)', 66, False),
                                           ('size', T('晶粒 (nm)'), 64, False), ('phase', T('归属'), 150, True)):
             self.peak_tree.heading(col, text=text, anchor='w' if col == 'phase' else 'center')
-            self.peak_tree.column(col, width=px(width), minwidth=px(min(width, 50)), stretch=stretch,
+            self.peak_tree.column(col, width=px(width), minwidth=px(min(width, 46)), stretch=stretch,
                                   anchor='w' if col == 'phase' else 'center')
         scroll = ttk.Scrollbar(frame, orient='vertical', command=self.peak_tree.yview)
         self.peak_tree.configure(yscrollcommand=scroll.set)
         self.peak_tree.pack(side='left', fill='x', expand=True)
         scroll.pack(side='right', fill='y')
-        ttk.Button(body, text=T('导出匹配结果 (CSV)…'), command=self.export_match).pack(fill='x', pady=(8, 0))
+        ttk.Button(body, text=T('导出匹配结果 (CSV)…'), width=0, command=self.export_match).pack(fill='x', pady=(8, 0))
         self.match = None
 
     def phase_number(self, key, low=None, positive=False):
-        value = float(self.phase_vars[key].get())
+        w = self.phase_widgets.get(key)
+        try:
+            value = float(self.phase_vars[key].get())
+        except ValueError as e:
+            mark_valid(w, False)
+            raise ValueError(T('请检查相分析参数：{name}').format(name=self.phase_vars[key].get() or key)) from e
         if not np.isfinite(value) or (positive and value <= 0) or (low is not None and value < low):
+            mark_valid(w, False)
             raise ValueError(T('请检查相分析参数：{name}').format(name=self.phase_vars[key].get() or key))
+        mark_valid(w, True)
         return value
 
     def sample_choices(self):
@@ -726,7 +1044,6 @@ class XRDView(ttk.Frame):
         path = filedialog.asksaveasfilename(title=T('导出匹配结果 (CSV)…'), defaultextension='.csv', filetypes=[('CSV', '*.csv')])
         if not path:
             return
-        import csv
         m = self.match
         try:
             with open(path, 'w', encoding='utf-8-sig', newline='') as stream:
@@ -754,22 +1071,47 @@ class XRDView(ttk.Frame):
     def broadening(self):
         """Scherrer settings when broadening is on, else None."""
         if not getattr(self, 'broaden_on', None) or not self.broaden_on.get():
+            for key in ('size', 'k'):
+                mark_valid(self.phase_widgets.get(key), True)
             return None
         return dict(size_nm=self.phase_number('size', positive=True), k=self.phase_number('k', positive=True))
 
     # ---------- drawing ----------
     def settings(self):
         settings = {}
+        bad_key = None
+        first_error = None
         for key, var in self.vars.items():
             value = var.get()
-            if key == 'height_cm' and not value.strip():
-                settings[key] = None
-            elif key == 'dpi':
-                settings[key] = int(value)
-            elif key in NUMERIC:
-                settings[key] = float(value)
-            else:
-                settings[key] = value
+            w = self.field_widgets.get(key)
+            try:
+                if key == 'height_cm' and not value.strip():
+                    settings[key] = None
+                elif key == 'dpi':
+                    v = int(value)
+                    if v <= 0:
+                        raise ValueError('DPI must be a positive whole number')
+                    settings[key] = v
+                elif key in NUMERIC:
+                    v = float(value)
+                    if not np.isfinite(v):
+                        raise ValueError(f'{key} must be finite')
+                    settings[key] = v
+                else:
+                    settings[key] = value
+                mark_valid(w, True)
+            except ValueError as err:
+                mark_valid(w, False)
+                if first_error is None:
+                    bad_key, first_error = key, err
+        if first_error is not None:
+            raise first_error
+        # Cross-field validation
+        if settings['xmax'] <= settings['xmin']:
+            mark_valid(self.field_widgets.get('xmin'), False)
+            mark_valid(self.field_widgets.get('xmax'), False)
+        if settings['spacing'] < 1.05:
+            mark_valid(self.field_widgets.get('spacing'), False)
         return settings
 
     def collect(self, settings):
@@ -798,7 +1140,7 @@ class XRDView(ttk.Frame):
     def schedule(self):
         if self._pending is not None:
             self.after_cancel(self._pending)
-        self._pending = self.after(600, lambda: self.draw(quiet=True))
+        self._pending = self.after(450, lambda: self.draw(quiet=True))
 
     def draw(self, quiet=False):
         self._pending = None
@@ -807,29 +1149,33 @@ class XRDView(ttk.Frame):
         try:
             settings = self.settings()
             samples, cards = self.collect(settings)
-            fig = make_figure(samples, cards, **settings)
-            self.mark_match(fig, settings)
+            make_figure(samples, cards, **settings, fig=self.figure)
+            self.mark_match(self.figure, settings)
         except Exception as e:
             if quiet:
-                self.app.status(T('预览未更新：{error}').format(error=e), 'error', timeout=12000)
+                self.app.status(T('输入数值无效，请检查红框字段') if isinstance(e, ValueError) else T('预览未更新：{error}').format(error=e),
+                                'error', timeout=8000)
             else:
                 messagebox.showerror('XRD', str(e))
             return False
-        if self.canvas is not None:
-            self.canvas.get_tk_widget().destroy()
-            for child in self.toolbar_holder.winfo_children():
-                child.destroy()
-        self.canvas = figure_canvas(fig, self.stage)
-        PlotToolbar(self.toolbar_holder, self.theme, self.canvas).pack(fill='x')
-        inches = tuple(float(v) for v in fig.get_size_inches())
+        inches = tuple(float(v) for v in self.figure.get_size_inches())
         self.rendered = dict(samples=samples, cards=cards, settings=settings, inches=inches)
-        self.fit()
+        self.toolbar.reset_history()
         if samples or cards:
+            if not self.toolbar_holder.winfo_ismapped():
+                self.toolbar_holder.pack(side='bottom', fill='x', padx=self.theme.px(14), pady=self.theme.pad(0, 10), before=self.stage)
             self.empty.place_forget()
+            self.fit()
+            self.info.set(T('{samples} 条图谱 · {cards} 张卡片  ·  导出尺寸 {w} × {h} cm  ·  PNG {dpi} DPI').format(
+                samples=len(samples), cards=len(cards), w=f'{inches[0] * 2.54:.2f}', h=f'{inches[1] * 2.54:.2f}', dpi=settings['dpi']))
         else:
+            self.toolbar_holder.pack_forget()
+            self.canvas.get_tk_widget().place_forget()
+            shadow = getattr(self.stage, '_shadow', None)
+            if shadow is not None and shadow.winfo_exists():
+                shadow.place_forget()
             self.empty.place(relx=.5, rely=.5, anchor='center')
-        self.info.set(T('{samples} 条图谱 · {cards} 张卡片  ·  导出尺寸 {w} × {h} cm  ·  PNG {dpi} DPI').format(
-            samples=len(samples), cards=len(cards), w=f'{inches[0] * 2.54:.2f}', h=f'{inches[1] * 2.54:.2f}', dpi=settings['dpi']))
+            self.info.set('')
         return True
 
     def schedule_fit(self):
@@ -837,11 +1183,11 @@ class XRDView(ttk.Frame):
             return
         if self._fit_job is not None:
             self.after_cancel(self._fit_job)
-        self._fit_job = self.after(150, self.fit)
+        self._fit_job = self.after(120, self.fit)
 
     def fit(self):
         self._fit_job = None
-        if self.canvas is not None and self.rendered:
+        if self.canvas is not None and self.rendered and (self.rendered['samples'] or self.rendered['cards']):
             fit_figure(self.canvas, self.stage, *self.rendered['inches'], theme=self.theme)
 
     # ---------- export ----------

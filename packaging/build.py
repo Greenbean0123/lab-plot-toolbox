@@ -33,6 +33,7 @@ WORK = ROOT / 'build' / 'pyinstaller'
 
 HIDDEN = ['labstudio.xrd.view', 'labstudio.tem.view', 'labstudio.uvvis.view', 'labstudio.nmr.view',  # loaded by name on first use
           'labstudio.update.manager', 'labstudio.update.installer', 'labstudio.update.cleanup',
+          'labstudio.dnd', 'labstudio.async_tasks', 'labstudio.state_sync',
           'labstudio.settings', 'labstudio.selftest', 'PIL._tkinter_finder',
           'matplotlib.backends.backend_tkagg', 'matplotlib.backends.backend_agg',
           'matplotlib.backends.backend_pdf', 'matplotlib.backends.backend_svg']
@@ -122,8 +123,16 @@ def build_mac(xrd_compat=False):
     app = ROOT / 'dist' / f'{name}.app'
     plist = app / 'Contents' / 'Info.plist'
     info = plistlib.loads(plist.read_bytes())
+    viewer = dict(CFBundleTypeRole='Viewer', LSHandlerRank='Alternate')
     info.update(CFBundleShortVersionString=VERSION, CFBundleVersion=VERSION, CFBundleDisplayName=name,
-                NSHighResolutionCapable=True, LSMinimumSystemVersion='11.0', NSHumanReadableCopyright='MIT License')
+                NSHighResolutionCapable=True, LSMinimumSystemVersion='11.0', NSHumanReadableCopyright='MIT License',
+                NSRequiresAquaSystemAppearance=False, LSApplicationCategoryType='public.app-category.education',
+                CFBundleDocumentTypes=[
+                    dict(viewer, CFBundleTypeName='Scientific plotting files',
+                         CFBundleTypeExtensions=['csv', 'txt', 'dat', 'xy', 'asc', 'cif', 'pdf', 'tif', 'tiff', 'json']),
+                    dict(viewer, CFBundleTypeName='Data and folders',
+                         LSItemContentTypes=['public.data', 'public.content', 'public.folder']),
+                ])
     plist.write_bytes(plistlib.dumps(info))
     run(['codesign', '--force', '--deep', '--sign', '-', app])  # ad-hoc signature (not notarized)
     self_test(app / 'Contents' / 'MacOS' / name)

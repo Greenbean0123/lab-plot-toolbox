@@ -1,14 +1,14 @@
-"""Reusable building blocks shared by all three tools.
+"""Reusable building blocks shared by all four tools.
 
 Visual structure: views sit on a soft 'canvas' colour; settings are grouped in white rounded cards
-(section()); previews float on the canvas, figures on a shadowed sheet of paper (fit_figure()).
+(section()); previews float on the canvas, figures on a bordered sheet of paper (fit_figure()).
 """
 import math
 import sys
 import tkinter as tk
 from tkinter import ttk, colorchooser
 
-from PIL import ImageTk
+from PIL import Image, ImageTk
 
 from .i18n import T
 
@@ -81,17 +81,17 @@ def install_wheel_router(root):
 
     for sequence in ('<MouseWheel>', '<Button-4>', '<Button-5>'):
         root.bind_all(sequence, route)
-        for cls in ('TCombobox', 'TSpinbox'):
+        for cls in ('TCombobox', 'TSpinbox', 'Invalid.TSpinbox'):
             root.bind_class(cls, sequence, route_and_stop)
 
 
 class Segmented(ttk.Frame):
-    """Tab switcher drawn on a canvas: a white pill glides to the selected tab.
+    """Tab switcher drawn on a canvas: a white pill marks the selected tab; keyboard Left/Right supported.
 
     Pages are stacked in one grid cell and only raised on switch, so a switch never re-lays out or
-    redraws page content; the only thing animated is the pill (one canvas item).
+    redraws page content.
     """
-    DURATION = 160  # ms; the page swap follows the animation
+    DURATION = 160
 
     def __init__(self, parent, theme, on_change=None):
         super().__init__(parent, style='Canvas.TFrame')
@@ -99,8 +99,10 @@ class Segmented(ttk.Frame):
         self.titles, self.pages, self.items = [], [], []
         self.current, self.hover = None, None
         self.pill_x, self._anim, self._images = 0.0, None, {}
+        self._geom_key = None
+        self._focused = False
         d = theme.d
-        self.bar = tk.Canvas(self, highlightthickness=0, borderwidth=0, height=self._height(), cursor='hand2')
+        self.bar = tk.Canvas(self, highlightthickness=0, borderwidth=0, height=self._height(), cursor='hand2', takefocus=1)
         self.bar.pack(fill='x', padx=d(14), pady=(d(4), d(6)))
         self.holder = ttk.Frame(self, style='Canvas.TFrame')
         self.holder.pack(fill='both', expand=True)
@@ -110,7 +112,22 @@ class Segmented(ttk.Frame):
         self.bar.bind('<Button-1>', self.click)
         self.bar.bind('<Motion>', lambda e: self.set_hover(self.index_at(e.x)))
         self.bar.bind('<Leave>', lambda e: self.set_hover(None))
-        theme.subscribe(self.redraw)
+        self.bar.bind('<FocusIn>', lambda e: self._set_focus(True))
+        self.bar.bind('<FocusOut>', lambda e: self._set_focus(False))
+        self.bar.bind('<Left>', lambda e: self._step(-1))
+        self.bar.bind('<Right>', lambda e: self._step(1))
+        self.bar.bind('<Home>', lambda e: self.titles and self.select(0))
+        self.bar.bind('<End>', lambda e: self.titles and self.select(len(self.titles) - 1))
+        theme.subscribe(lambda: self.redraw(force=True))
+
+    def _set_focus(self, focused):
+        self._focused = focused
+        self.redraw(force=True)
+
+    def _step(self, delta):
+        if self.titles and self.current is not None:
+            self.select((self.current + delta) % len(self.titles))
+        return 'break'
 
     # ---------- geometry ----------
     def _height(self):
@@ -128,7 +145,7 @@ class Segmented(ttk.Frame):
         return max(0, min(len(self.titles) - 1, int(x // self._segment())))
 
     # ---------- drawing ----------
-    def redraw(self):
+    def redraw(self, force=False):
         """Rebuild images for the current size and theme (resize, theme or scale change)."""
         if not self.bar.winfo_exists():
             return
@@ -139,17 +156,26 @@ class Segmented(ttk.Frame):
             self.bar.configure(height=height)
         width = self.bar.winfo_width()
         self.bar.configure(background=c['canvas'])
+        if width < 10 or not self.titles:
+            self.bar.delete('all')
+            self.items = []
+            self._geom_key = None
+            return
+        key = (width, height, self.theme.mode, len(self.titles), self._focused)
+        inset = d(4)
+        seg = self._segment()
+        if force or key != self._geom_key:
+            self._geom_key = key
+            outline = c['accent'] if self._focused else None
+            self._images['track'] = ImageTk.PhotoImage(
+                self.theme.flat(rounded((width, height), d(9), c['field'], outline=outline, width=d(1.2)), 'canvas'),
+                master=self.bar)
+            pill = rounded((max(4, round(seg - 2 * inset)) + 2, height - 2 * inset + 2), d(7), c['seg_active'],
+                           outline=c['strong_border'] if self.theme.mode == 'dark' else None,
+                           shadow=(c['shadow'], 1.2, 0.5), inset=1)
+            self._images['pill'] = ImageTk.PhotoImage(self.theme.flat(pill, 'field'), master=self.bar)
         self.bar.delete('all')
         self.items = []
-        if width < 10 or not self.titles:
-            return
-        inset = d(4)
-        self._images['track'] = ImageTk.PhotoImage(self.theme.flat(rounded((width, height), d(9), c['field']), 'canvas'),
-                                                   master=self.bar)
-        seg = self._segment()
-        pill = rounded((max(4, round(seg - 2 * inset)) + 2, height - 2 * inset + 2), d(7), c['surface'],
-                       shadow=(c['shadow'], 1.2, 0.5), inset=1)
-        self._images['pill'] = ImageTk.PhotoImage(self.theme.flat(pill, 'field'), master=self.bar)
         self.bar.create_image(0, 0, anchor='nw', image=self._images['track'])
         if self._anim is None and self.current is not None:
             self.pill_x = self._target(self.current)
@@ -172,7 +198,6 @@ class Segmented(ttk.Frame):
 
     # ---------- behaviour ----------
     def add(self, title):
-        index = len(self.pages)
         page = ScrollPanel(self.holder, self.theme)
         page.grid(row=0, column=0, sticky='nsew')  # all pages share one cell; the current one is raised
         self.pages.append(page)
@@ -181,17 +206,17 @@ class Segmented(ttk.Frame):
             self.select(0, animate=False)
         else:
             self.pages[self.current].tkraise()
-        self.redraw()
+        self.redraw(force=True)
         return page.body
 
     def click(self, event):
+        self.bar.focus_set()
         index = self.index_at(event.x)
         if index is not None:
             self.select(index)
 
     def select(self, index, animate=True):
-        """Switch at once. The pill jumps rather than slides: showing a page blocks while it paints, so a slide
-        either stalls half-way or delays the page; an immediate response feels smoother than either."""
+        """Switch at once. The pill jumps rather than slides so the page answers immediately."""
         if self.current == index:
             return
         self.current = index
@@ -202,7 +227,7 @@ class Segmented(ttk.Frame):
         if self.items:
             self.pill_x = self._target(index)
             self.bar.coords(self.pill, self.pill_x - 1, self.theme.d(4) - 1)
-            self.bar.update_idletasks()  # the tab bar answers the click before the page swap
+            self.bar.update_idletasks()
         self.show_page(index)
 
     def show_page(self, index):
@@ -210,7 +235,7 @@ class Segmented(ttk.Frame):
         page = self.pages[index]
         if not page.winfo_manager():
             page.grid()
-        page.tkraise()  # raising only repaints; re-mapping a page also re-creates its windows (about 2x slower)
+        page.tkraise()
         LabStudio.flush_paint(self.holder)
         if self.on_change:
             self.on_change(index)
@@ -224,7 +249,7 @@ class PreviewSwitch(ttk.Frame):
         self.command = command
         self.buttons = {}
         for value, text in options:
-            b = ttk.Button(self, text=text, style='PreviewSeg.TButton', command=lambda v=value: self.command(v))
+            b = ttk.Button(self, text=text, width=0, style='PreviewSeg.TButton', command=lambda v=value: self.command(v))
             b.pack(side='left')
             self.buttons[value] = b
 
@@ -258,6 +283,21 @@ def hint(parent, text, pady=(8, 0)):
     return label
 
 
+def mark_valid(widget, valid=True):
+    """Toggle a red outline on an Entry or Spinbox without interrupting typing."""
+    if widget is None or not widget.winfo_exists():
+        return
+    cls = widget.winfo_class()
+    if cls == 'TEntry':
+        target = 'TEntry' if valid else 'Invalid.TEntry'
+    elif cls == 'TSpinbox':
+        target = 'TSpinbox' if valid else 'Invalid.TSpinbox'
+    else:
+        return
+    if str(widget.cget('style') or cls) != target:
+        widget.configure(style=target)
+
+
 class Form(ttk.Frame):
     """Two-column label / control grid with consistent spacing."""
 
@@ -272,7 +312,7 @@ class Form(ttk.Frame):
 
     def _label(self, text):
         ttk.Label(self, text=text, width=-self.label_width, style='Muted.TLabel').grid(
-            row=self.row, column=0, sticky='w', padx=(0, self.theme.d(12)), pady=self.gap)
+            row=self.row, column=0, sticky='w', padx=(0, self.theme.d(10)), pady=self.gap)
 
     def _place(self, widget):
         widget.grid(row=self.row, column=1, sticky='ew', pady=self.gap)
@@ -309,23 +349,42 @@ class Form(ttk.Frame):
         box = ttk.Frame(self)
         box.columnconfigure(0, weight=1)
         box.columnconfigure(2, weight=1)
-        ttk.Entry(box, textvariable=var_a, width=6).grid(row=0, column=0, sticky='ew')
-        ttk.Label(box, text=separator, style='Muted.TLabel').grid(row=0, column=1, padx=self.theme.d(6))
-        ttk.Entry(box, textvariable=var_b, width=6).grid(row=0, column=2, sticky='ew')
+        e1 = ttk.Entry(box, textvariable=var_a, width=5)
+        e1.grid(row=0, column=0, sticky='ew')
+        ttk.Label(box, text=separator, style='Muted.TLabel').grid(row=0, column=1, padx=self.theme.d(5))
+        e2 = ttk.Entry(box, textvariable=var_b, width=5)
+        e2.grid(row=0, column=2, sticky='ew')
+        box.entries = (e1, e2)
         return self._place(box)
 
-    def color(self, text, var, title=None):
+    def color(self, text, var, title=None, presets=None, resolver=None):
         self._label(text)
-        box = ttk.Frame(self)
-        box.columnconfigure(1, weight=1)
-        swatch = ColorSwatch(box, self.theme, var, title or text)
+        outer = ttk.Frame(self)
+        outer.columnconfigure(1, weight=1)
+        swatch = ColorSwatch(outer, self.theme, var, title or text, resolver=resolver)
         swatch.grid(row=0, column=0, padx=(0, self.theme.d(8)))
-        ttk.Entry(box, textvariable=var, width=9).grid(row=0, column=1, sticky='ew')
-        return self._place(box)
+        entry = ttk.Entry(outer, textvariable=var, width=8)
+        entry.grid(row=0, column=1, sticky='ew')
+        strip = None
+        if presets:
+            strip = PresetColorBar(outer, self.theme, var, presets)
+            strip.grid(row=1, column=0, columnspan=2, sticky='ew', pady=(self.theme.d(4), 0))
+
+        def set_enabled(enabled):
+            entry.state(['!disabled'] if enabled else ['disabled'])
+            swatch.set_enabled(enabled)
+            if strip is not None:
+                strip.set_enabled(enabled)
+
+        outer.entry = entry
+        outer.swatch = swatch
+        outer.set_enabled = set_enabled
+        return self._place(outer)
 
     def check(self, text, var, command=None):
         widget = ttk.Checkbutton(self, text='  ' + text, variable=var, command=command)
         widget.grid(row=self.row, column=0, columnspan=2, sticky='w', pady=self.gap)
+        widget.bind('<Configure>', lambda e: None)
         self.row += 1
         return widget
 
@@ -339,41 +398,129 @@ class Form(ttk.Frame):
 
 
 class ColorSwatch(tk.Label):
-    """Clickable rounded color chip bound to a StringVar."""
+    """Clickable and keyboard-focusable rounded color chip bound to a StringVar."""
 
-    def __init__(self, parent, theme, var, title='Color', size=26):
-        super().__init__(parent, borderwidth=0, highlightthickness=0, cursor='hand2')
+    def __init__(self, parent, theme, var, title='Color', size=26, resolver=None):
+        super().__init__(parent, borderwidth=0, highlightthickness=0, cursor='hand2', takefocus=1)
         self.theme, self.var, self.title, self.size = theme, var, title, theme.d(size)
+        self.resolver = resolver
+        self._focused = False
+        self._enabled = True
         self.photo = None
         self.bind('<Button-1>', self.pick)
+        self.bind('<Return>', self.pick)
+        self.bind('<space>', self.pick)
+        self.bind('<FocusIn>', lambda e: self._set_focus(True))
+        self.bind('<FocusOut>', lambda e: self._set_focus(False))
         var.trace_add('write', lambda *_: self.paint())
         theme.subscribe(self.paint)
         self.paint()
+
+    def set_enabled(self, enabled):
+        self._enabled = bool(enabled)
+        self.configure(cursor='hand2' if self._enabled else '', takefocus=1 if self._enabled else 0)
+        self.paint()
+
+    def _set_focus(self, focused):
+        self._focused = focused
+        self.paint()
+
+    def _resolved(self):
+        raw = self.var.get().strip()
+        if not raw:
+            return ''
+        candidate = self.resolver(raw) if self.resolver else raw
+        try:
+            rgb = self.winfo_rgb(candidate)
+            return candidate if candidate.startswith('#') else '#%02x%02x%02x' % tuple(v // 257 for v in rgb)
+        except tk.TclError:
+            return None
 
     def paint(self):
         if not self.winfo_exists():
             return
         from .theme import rounded
         c, s = self.theme.c, self.size
-        try:
-            self.winfo_rgb(self.var.get())
-            color = self.var.get() if self.var.get().startswith('#') else '#%02x%02x%02x' % tuple(
-                v // 257 for v in self.winfo_rgb(self.var.get()))
-        except tk.TclError:
-            color = None
-        image = rounded((s, s), self.theme.d(6), color or c['subtle'], c['strong_border'] if color else c['danger'], self.theme.d(1))
+        color = self._resolved()
+        if not self._enabled or color == '':
+            fill, outline = c['subtle'], c['border']
+        elif color is None:
+            fill, outline = c['subtle'], c['danger']
+        else:
+            fill, outline = color, (c['accent'] if self._focused else c['strong_border'])
+        image = rounded((s, s), self.theme.d(6), fill, outline, self.theme.d(1.5 if self._focused and self._enabled else 1))
         self.photo = ImageTk.PhotoImage(image, master=self)
         self.configure(image=self.photo, background=c['surface'])
 
     def pick(self, _=None):
-        try:
-            initial = self.var.get()
-            self.winfo_rgb(initial)
-        except tk.TclError:
-            initial = '#000000'
+        if not self._enabled:
+            return
+        resolved = self._resolved()
+        initial = resolved if resolved else '#000000'
         chosen = colorchooser.askcolor(initial, title=self.title, parent=self.winfo_toplevel())[1]
         if chosen:
             self.var.set(chosen)
+
+
+class PresetColorBar(tk.Canvas):
+    """Row of clickable colour-blind-safe preset chips that set a StringVar."""
+
+    def __init__(self, parent, theme, var, presets):
+        # presets: [(value_to_store, hex_color), ...]
+        self.theme, self.var, self.presets = theme, var, list(presets)
+        self._enabled = True
+        h = theme.d(18)
+        super().__init__(parent, height=h, highlightthickness=0, borderwidth=0, cursor='hand2')
+        self.bind('<Configure>', lambda e: self.redraw())
+        self.bind('<Button-1>', self.click)
+        var.trace_add('write', lambda *_: self.redraw())
+        theme.subscribe(self.redraw)
+
+    def set_enabled(self, enabled):
+        self._enabled = bool(enabled)
+        self.configure(cursor='hand2' if self._enabled else '')
+        self.redraw()
+
+    def redraw(self):
+        if not self.winfo_exists():
+            return
+        from .theme import rounded
+        c, d = self.theme.c, self.theme.d
+        self.configure(background=c['surface'])
+        self.delete('all')
+        self._chip_photos = []
+        w = max(1, self.winfo_width())
+        h = max(1, self.winfo_height())
+        n = len(self.presets)
+        if not n or w < 10:
+            return
+        gap = d(4)
+        chip_w = max(d(12), min(d(26), round((w - gap * (n - 1)) / n)))
+        cur = self.var.get().strip().lower()
+        alpha = 255 if self._enabled else 95
+        for i, (val, hx) in enumerate(self.presets):
+            x0 = i * (chip_w + gap)
+            selected = self._enabled and cur in (val.lower(), hx.lower())
+            rgb = tuple(int(hx.lstrip('#')[k:k + 2], 16) for k in (0, 2, 4))
+            outline = c['accent'] if selected else c['strong_border']
+            im = rounded((chip_w, h - 2), d(4), (*rgb, alpha), outline, d(1.6 if selected else 1))
+            ph = ImageTk.PhotoImage(im, master=self)
+            self._chip_photos.append(ph)
+            self.create_image(x0, 1, anchor='nw', image=ph)
+
+    def click(self, event):
+        if not self._enabled:
+            return
+        n = len(self.presets)
+        if not n:
+            return
+        d = self.theme.d
+        w = max(1, self.winfo_width())
+        gap = d(4)
+        chip_w = max(d(12), min(d(26), round((w - gap * (n - 1)) / n)))
+        idx = int(event.x // (chip_w + gap))
+        if 0 <= idx < n:
+            self.var.set(self.presets[idx][0])
 
 
 class Dialog(tk.Toplevel):
@@ -404,10 +551,12 @@ class Dialog(tk.Toplevel):
     def show(self):
         self.update_idletasks()
         master = self.master
+        min_y = 32 if sys.platform == 'darwin' else 0
         x = master.winfo_rootx() + (master.winfo_width() - self.winfo_reqwidth()) // 2
         y = master.winfo_rooty() + max(40, (master.winfo_height() - self.winfo_reqheight()) // 3)
-        self.geometry(f'+{max(0, x)}+{max(0, y)}')
+        self.geometry(f'+{max(0, x)}+{max(min_y, y)}')
         self.deiconify()
+        self.theme.sync_window_chrome(self)
         self.grab_set()
         self.focus_set()
         self.wait_window()
@@ -456,22 +605,30 @@ class ToolLayout:
     """Header (title + actions) above a resizable split: settings cards on the left, preview on the right."""
 
     def __init__(self, view, theme, title, subtitle, controls_width=390):
+        self.view = view
         self.theme = theme
+        self.controls_width = controls_width
+        self._last_factor = theme.factor
         view.configure(style='Canvas.TFrame')
-        header = ttk.Frame(view, padding=theme.pad(28, 22, 24, 12), style='Canvas.TFrame')
+        header = ttk.Frame(view, padding=theme.pad(28, 18, 24, 10), style='Canvas.TFrame')
         header.pack(fill='x')
-        # Actions are packed first so they keep their full width; the subtitle wraps instead.
+        self.header = header
+        # Actions are packed first so they keep their full width; the subtitle wraps or hides when cramped.
         self.actions = ttk.Frame(header, style='Canvas.TFrame')
-        self.actions.pack(side='right', anchor='center', padx=theme.pad(16, 0))
+        self.actions.pack(side='right', anchor='center', padx=theme.pad(12, 0))
         titles = ttk.Frame(header, style='Canvas.TFrame')
         titles.pack(side='left', fill='x', expand=True)
+        self.titles = titles
         ttk.Label(titles, text=title, style='Title.TLabel').pack(anchor='w')
-        sub = ttk.Label(titles, text=subtitle, style='Sub.TLabel', wraplength=300, justify='left')
+        sub = ttk.Label(titles, text=subtitle, style='Sub.TLabel', wraplength=400, justify='left')
         sub.pack(anchor='w', fill='x', pady=(theme.d(2), 0))
-        sub.bind('<Configure>', lambda e: sub.configure(wraplength=max(150, e.width)))
+        self.sub = sub
+        self._sub_visible = True
+        header.bind('<Configure>', self._adapt_header)
+        sub.bind('<Configure>', self._adapt_subtitle)
         # The divider between settings and preview: a visible line that brightens under the pointer; while dragging
         # an accent guide line follows the mouse and the panes are resized once, on release.
-        self.split = tk.PanedWindow(view, orient='horizontal', sashwidth=theme.d(5), sashrelief='flat',
+        self.split = tk.PanedWindow(view, orient='horizontal', sashwidth=max(2, theme.d(3)), sashrelief='flat',
                                     opaqueresize=False, borderwidth=0, showhandle=False, sashcursor='sb_h_double_arrow',
                                     proxyrelief='flat', proxyborderwidth=0)
         self._sash_hover = False
@@ -480,17 +637,50 @@ class ToolLayout:
         self.split.pack(fill='both', expand=True, padx=(0, theme.d(16)), pady=(0, theme.d(8)))
         self.controls = ttk.Frame(self.split, style='Canvas.TFrame')
         self.preview = ttk.Frame(self.split, style='Preview.TFrame')
-        self.split.add(self.controls, minsize=theme.px(300), width=theme.px(controls_width), stretch='never')
-        self.split.add(self.preview, minsize=theme.px(320), stretch='always')
+        self.split.add(self.controls, minsize=theme.px(290), width=theme.px(controls_width), stretch='never')
+        self.split.add(self.preview, minsize=theme.px(300), stretch='always')
         theme.subscribe(self.paint)
         self.paint()
 
+    def _adapt_header(self, event=None):
+        if event is not None and event.widget is not self.header:
+            return
+        if not self.sub.winfo_exists():
+            return
+        hw = self.header.winfo_width()
+        if hw <= 50:
+            return
+        avail = hw - self.actions.winfo_reqwidth() - self.theme.d(64)
+        threshold = self.theme.px(210 if self._sub_visible else 240)
+        should_show = avail >= threshold
+        if should_show and not self._sub_visible:
+            self.sub.pack(anchor='w', fill='x', pady=(self.theme.d(2), 0))
+            self._sub_visible = True
+        elif not should_show and self._sub_visible:
+            self.sub.pack_forget()
+            self._sub_visible = False
+
+    def _adapt_subtitle(self, event):
+        if self._sub_visible and event.width > 40:
+            target = max(120, event.width - 4)
+            if abs(int(self.sub.cget('wraplength')) - target) > 2:
+                self.sub.configure(wraplength=target)
+
     def paint(self):
+        if not self.split.winfo_exists():
+            return
         c = self.theme.c
-        self.split.configure(background=c['faint'] if self._sash_hover else c['strong_border'], proxybackground=c['accent'])
+        self.split.configure(background=c['accent'] if self._sash_hover else c['border'], proxybackground=c['accent'])
+        if self.theme.factor != self._last_factor:
+            self._last_factor = self.theme.factor
+            try:
+                self.split.paneconfigure(self.controls, minsize=self.theme.px(290), width=self.theme.px(self.controls_width))
+                self.split.paneconfigure(self.preview, minsize=self.theme.px(300))
+            except tk.TclError:
+                pass
+            self._adapt_header()
 
     def _hover_sash(self, event):
-        # The panes cover everything but the sash, so motion over the split itself is motion over the sash.
         self._set_sash_hover(bool(self.split.identify(event.x, event.y)))
 
     def _set_sash_hover(self, value):
@@ -499,7 +689,8 @@ class ToolLayout:
             self.paint()
 
     def action(self, text, command, accent=False):
-        button = ttk.Button(self.actions, text=text, command=command, style='HeadAccent.TButton' if accent else 'Head.TButton')
+        button = ttk.Button(self.actions, text=text, width=0, command=command,
+                            style='HeadAccent.TButton' if accent else 'Head.TButton')
         button.pack(side='right', padx=(self.theme.d(8), 0))
         return button
 
@@ -507,13 +698,74 @@ class ToolLayout:
 def button_row(parent, buttons, pady=(0, 6), equal=True):
     """Buttons of equal width in one row. buttons: [(text, command), ...]"""
     theme = _theme_of(parent)
-    gap = theme.d(8) if theme else 6
+    gap = theme.d(6 if len(buttons) >= 3 else 8) if theme else 6
+    style = 'Compact.TButton' if len(buttons) >= 3 else 'TButton'
     row = ttk.Frame(parent)
     row.pack(fill='x', pady=tuple(theme.d(v) for v in pady) if theme else pady)
     for i, (text, command) in enumerate(buttons):
-        ttk.Button(row, text=text, command=command).grid(row=0, column=i, sticky='ew', padx=(0 if i == 0 else gap, 0))
+        ttk.Button(row, text=text, width=0, style=style, command=command).grid(
+            row=0, column=i, sticky='ew', padx=(0 if i == 0 else gap, 0))
         row.columnconfigure(i, weight=1, uniform='buttons' if equal else None)
     return row
+
+
+def bind_context_menu(widget, handler):
+    """Bind secondary/context click across Windows, Linux (<Button-3>) and macOS Aqua (<Button-2>, Control-Click)."""
+    widget.bind('<Button-3>', handler)
+    if sys.platform == 'darwin':
+        widget.bind('<Button-2>', handler)
+        widget.bind('<Control-Button-1>', handler)
+
+
+def bind_option_vertical(widget, on_move_key):
+    """Bind Alt+Up/Down (and macOS Option+Up/Down) for keyboard list reordering."""
+    widget.bind('<Alt-Up>', lambda e: on_move_key(-1))
+    widget.bind('<Alt-Down>', lambda e: on_move_key(1))
+    if sys.platform == 'darwin':
+        for seq, step in (('<Option-Up>', -1), ('<Option-Down>', 1)):
+            try:
+                widget.bind(seq, lambda e, s=step: on_move_key(s))
+            except tk.TclError:
+                pass
+
+
+def enable_tree_reorder(tree, on_reorder, skip_columns=('#1',), on_delete=None, on_move_key=None):
+    """Add drag-to-reorder and keyboard Delete / Alt(Option)+Up / Alt(Option)+Down to a flat Treeview."""
+    state = {'drag': None, 'moved': False}
+
+    def start(event):
+        row = tree.identify_row(event.y)
+        col = tree.identify_column(event.x)
+        state['drag'], state['moved'] = None, False
+        if not row or col in skip_columns:
+            return
+        state['drag'] = row
+
+    def motion(event):
+        drag = state['drag']
+        if not drag or not tree.exists(drag):
+            return
+        target = tree.identify_row(event.y)
+        if target and target != drag:
+            tree.move(drag, '', tree.index(target))
+            tree.configure(cursor='fleur')
+            state['moved'] = True
+
+    def end(_=None):
+        drag, moved = state['drag'], state['moved']
+        state['drag'], state['moved'] = None, False
+        tree.configure(cursor='')
+        if drag and moved:
+            on_reorder(list(tree.get_children()))
+
+    tree.bind('<ButtonPress-1>', start, add='+')
+    tree.bind('<B1-Motion>', motion, add='+')
+    tree.bind('<ButtonRelease-1>', end, add='+')
+    if on_delete is not None:
+        tree.bind('<Delete>', lambda e: on_delete())
+        tree.bind('<BackSpace>', lambda e: on_delete())
+    if on_move_key is not None:
+        bind_option_vertical(tree, on_move_key)
 
 
 class PlotToolbar(ttk.Frame):
@@ -532,10 +784,16 @@ class PlotToolbar(ttk.Frame):
         self.buttons = {}
         for key, text, command in (('home', T('复位视图'), self.home), ('pan', T('平移'), lambda: self.mode('pan')),
                                    ('zoom', T('框选放大'), lambda: self.mode('zoom'))):
-            button = ttk.Button(self, text=' ' + text, image=theme.icon(key), compound='left', style='PreviewTool.TButton', command=command)
+            button = ttk.Button(self, text=' ' + text, width=0, image=theme.icon(key), compound='left',
+                                style='PreviewTool.TButton', command=command)
             button.pack(side='left', padx=(0, theme.d(4)))
             self.buttons[key] = button
         ttk.Label(self, textvariable=message, style='Preview.TLabel').pack(side='right')
+
+    def reset_history(self):
+        """Clear old zoom history after a full figure rebuild while keeping the toolbar alive."""
+        self.nav._nav_stack.clear()
+        self.nav.push_current()
 
     def home(self):
         self.nav.home()
@@ -558,8 +816,8 @@ def figure_canvas(figure, master):
 
 
 def fit_figure(canvas, stage, width_in, height_in, theme=None):
-    """Show the whole figure at its export proportions, as large as the stage allows, on a soft shadow."""
-    margin = theme.d(24) if theme else 0
+    """Show the whole figure at its export proportions, as large as the stage allows, on a crisp sheet."""
+    margin = theme.d(20) if theme else 0
     aw, ah = stage.winfo_width() - 2 * margin, stage.winfo_height() - 2 * margin
     if aw < 10 or ah < 10 or width_in <= 0 or height_in <= 0:
         return None
@@ -615,12 +873,17 @@ class Tooltip:
         label.pack()
         self.window.update_idletasks()
         w = self.widget
+        sw, sh = w.winfo_screenwidth(), w.winfo_screenheight()
+        lw, lh = label.winfo_reqwidth(), label.winfo_reqheight()
         if self.side == 'right':
             x = w.winfo_rootx() + w.winfo_width() + 8
-            y = w.winfo_rooty() + (w.winfo_height() - label.winfo_reqheight()) // 2
+            y = w.winfo_rooty() + (w.winfo_height() - lh) // 2
         else:
-            x = w.winfo_rootx() + (w.winfo_width() - label.winfo_reqwidth()) // 2
-            y = w.winfo_rooty() - label.winfo_reqheight() - 6
+            x = w.winfo_rootx() + (w.winfo_width() - lw) // 2
+            y = w.winfo_rooty() - lh - 6
+        min_y = 32 if sys.platform == 'darwin' else 4
+        x = max(4, min(sw - lw - 4, x))
+        y = max(min_y, min(sh - lh - 4, y))
         self.window.wm_geometry(f'+{x}+{y}')
 
     def hide(self, _=None):
@@ -628,3 +891,161 @@ class Tooltip:
         if self.window is not None:
             self.window.destroy()
             self.window = None
+
+
+class EmptyState(ttk.Frame):
+    """Centered preview placeholder card with quick-action buttons and drag-and-drop guidance."""
+
+    def __init__(self, parent, theme, title, actions=(), icon=None):
+        super().__init__(parent, style='Card.TFrame', padding=theme.pad(32, 26))
+        self.theme = theme
+        self._icon_source = icon
+        self._icon_photo = None
+        self._icon_label = None
+        if icon is not None:
+            self._icon_label = ttk.Label(self)
+            self._icon_label.pack(pady=(0, theme.d(12)))
+            self._render_icon()
+            theme.subscribe(self._render_icon)
+        ttk.Label(self, text=title, style='H2.TLabel', justify='center', wraplength=theme.px(360)).pack()
+        ttk.Label(self, text=T('支持将文件或文件夹直接拖入窗口打开'), style='Hint.TLabel', justify='center').pack(
+            pady=(theme.d(6), theme.d(16) if actions else 0))
+        if actions:
+            row = ttk.Frame(self)
+            row.pack()
+            for i, (label, cmd, primary) in enumerate(actions):
+                ttk.Button(row, text=label, width=0, style='Accent.TButton' if primary else 'TButton',
+                           command=cmd).pack(side='left', padx=(0 if i == 0 else theme.d(8), 0))
+
+    def _render_icon(self):
+        if self._icon_label is None or not self._icon_label.winfo_exists():
+            return
+        if isinstance(self._icon_source, Image.Image):
+            s = self.theme.px(36)
+            self._icon_photo = ImageTk.PhotoImage(self._icon_source.resize((s, s), Image.Resampling.LANCZOS), master=self)
+            self._icon_label.configure(image=self._icon_photo)
+        else:
+            self._icon_photo = self._icon_source
+            self._icon_label.configure(image=self._icon_photo)
+
+
+class DropZone(tk.Canvas):
+    """Clickable dashed drop target that highlights when files are dragged over the window."""
+
+    def __init__(self, parent, theme, title, subtitle='', command=None, height=110):
+        self.theme = theme
+        self.title = title
+        self.subtitle = subtitle
+        self.command = command
+        self._hovered = False
+        self._drag_active = False
+        self._active_prompt = None
+        self._bg_photo = None
+        super().__init__(parent, height=theme.px(height), highlightthickness=0, borderwidth=0,
+                         cursor='hand2' if command else 'arrow')
+        self.bind('<Configure>', lambda e: self.redraw())
+        if command is not None:
+            self.bind('<Button-1>', lambda e: command())
+            self.bind('<Enter>', lambda e: self._set_hover(True))
+            self.bind('<Leave>', lambda e: self._set_hover(False))
+        theme.subscribe(self.redraw)
+
+    def _set_hover(self, value):
+        if self._hovered != value:
+            self._hovered = value
+            self.redraw()
+
+    def set_drag_active(self, active, prompt=None):
+        active = bool(active)
+        if self._drag_active != active or self._active_prompt != prompt:
+            self._drag_active = active
+            self._active_prompt = prompt if active else None
+            self.redraw()
+
+    def redraw(self):
+        if not self.winfo_exists():
+            return
+        from .theme import rounded
+        c, d, f = self.theme.c, self.theme.d, self.theme.fonts
+        self.configure(background=c['surface'])
+        self.delete('all')
+        w, h = self.winfo_width(), self.winfo_height()
+        if w < 24 or h < 24:
+            return
+        fill = c['accent_soft'] if self._drag_active else (c['hover'] if self._hovered else c['subtle'])
+        im = rounded((w, h), d(8), fill)
+        self._bg_photo = ImageTk.PhotoImage(im, master=self)
+        self.create_image(0, 0, anchor='nw', image=self._bg_photo)
+        pad = d(5)
+        outline = c['accent'] if (self._drag_active or self._hovered) else c['strong_border']
+        self.create_rectangle(pad, pad, w - pad - 1, h - pad - 1, outline=outline,
+                              width=max(1, d(1.6 if self._drag_active else 1.1)), dash=(max(3, d(5)), max(2, d(4))))
+        icon = self.theme.icon('upload.accent' if self._drag_active else 'upload.muted')
+        prompt = self._active_prompt or self.title
+        show_sub = bool(self.subtitle) and not self._active_prompt
+        ic_item = self.create_image(w / 2, 0, anchor='n', image=icon)
+        ib = self.bbox(ic_item) or (0, 0, 0, d(22))
+        ih = ib[3] - ib[1]
+        t_item = self.create_text(w / 2, ih + d(8), anchor='n', text=prompt,
+                                  fill=c['accent'] if self._drag_active else c['text'],
+                                  font=f['bold'] if self._drag_active else f['small'],
+                                  width=max(80, w - d(28)), justify='center')
+        tb = self.bbox(t_item) or (0, ih + d(8), 0, ih + d(26))
+        total_h = tb[3]
+        s_item = None
+        if show_sub:
+            s_item = self.create_text(w / 2, tb[3] + d(6), anchor='n', text=self.subtitle, fill=c['muted'],
+                                      font=f['small'], width=max(80, w - d(28)), justify='center')
+            sb = self.bbox(s_item) or (0, tb[3] + d(6), 0, tb[3] + d(24))
+            total_h = sb[3]
+        dy = max(d(10), (h - total_h) / 2)
+        for item in (ic_item, t_item, s_item):
+            if item is not None:
+                self.move(item, 0, dy)
+
+
+class DropBanner(tk.Canvas):
+    """Floating top-center pill shown while external files are dragged over the main window."""
+
+    def __init__(self, parent, theme):
+        self.theme = theme
+        self._prompt = None
+        self._visible = False
+        self._bg_photo = None
+        super().__init__(parent, width=theme.px(440), height=theme.px(58), highlightthickness=0, borderwidth=0)
+        theme.subscribe(self.redraw)
+
+    def show_prompt(self, prompt=None):
+        if not self.winfo_exists():
+            return
+        if self._prompt != prompt or not self._visible:
+            self._prompt = prompt
+            self._visible = True
+            self.redraw()
+            self.place(relx=0.5, y=self.theme.px(14), anchor='n')
+            tk.Misc.lift(self)
+
+    def hide_banner(self):
+        self._prompt = None
+        self._visible = False
+        if self.winfo_exists():
+            self.place_forget()
+
+    def redraw(self):
+        if not self.winfo_exists():
+            return
+        from .theme import rounded
+        c, d, px, f = self.theme.c, self.theme.d, self.theme.px, self.theme.fonts
+        w, h = px(460), px(58)
+        self.configure(width=w, height=h, background=c['canvas'])
+        self.delete('all')
+        im = rounded((w, h), d(12), c['accent_soft'], c['accent'], d(2))
+        self._bg_photo = ImageTk.PhotoImage(im, master=self)
+        self.create_image(0, 0, anchor='nw', image=self._bg_photo)
+        self.create_image(d(28), h / 2, anchor='center', image=self.theme.icon('upload.accent'))
+        headline = self._prompt or T('松开鼠标即可导入文件')
+        self.create_text(d(50), h * 0.36, anchor='w', text=headline, fill=c['accent'], font=f['bold'])
+        self.create_text(d(50), h * 0.68, anchor='w',
+                         text=T('拖入图谱、卡片、TEM 图片、光谱或 Bruker 文件夹即可直接加载'),
+                         fill=c['muted'], font=f['small'], width=w - d(64))
+

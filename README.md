@@ -45,12 +45,16 @@ programs pixel by pixel.
 
 ## Run from source
 
-On Windows, double-click **`启动.bat`** (the first run creates `.venv` and installs dependencies). Or manually:
+On Windows, double-click **`启动.bat`**; on macOS, double-click **`启动.command`** (if needed, run `chmod +x 启动.command` once). The first run creates `.venv` and installs dependencies automatically. Or manually:
 
 ```sh
 python -m venv .venv
+# Windows:
 .venv\Scripts\python -m pip install -r requirements.txt
-.venv\Scripts\python main.py          # optionally pass xrd | tem | uvvis
+.venv\Scripts\python main.py          # optionally pass xrd | tem | uvvis | nmr
+# macOS / Linux:
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python main.py              # optionally pass xrd | tem | uvvis | nmr
 ```
 
 Requires Python 3.9+ with Tkinter. Runtime dependencies are about 150 MB; SciPy is not needed.
@@ -81,10 +85,10 @@ python tests/test_equivalence.py  # compare with the original programs (needs th
 
 ## Language and settings
 
-English by default. The gear in the bottom-right corner (or `Ctrl+,`) opens Settings: theme, interface size, language
+English by default. The gear in the bottom-right corner (or `Ctrl+,` / `⌘,`) opens Settings: theme, interface size, language
 and updates. Preferences are stored in `%LOCALAPPDATA%\LabPlotStudio` (macOS: `~/Library/Application Support/LabPlotStudio`),
 never in the program folder.
 
-Shortcuts: `Ctrl+O` open · `Ctrl+S` export · `F5` refresh preview · in the TEM preview, scroll to zoom and right-drag to pan
+Shortcuts: `Ctrl+O` / `⌘O` open · `Ctrl+S` / `⌘S` export · `F5` / `⌘R` refresh preview · `Ctrl+Z` / `⌘Z` undo · in the TEM preview, scroll/trackpad to zoom and secondary-drag to pan · drag files or folders directly into the window (or onto the macOS Dock icon) to load them.
 
 MIT License.

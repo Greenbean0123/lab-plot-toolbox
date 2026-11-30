@@ -18,12 +18,25 @@ class UpdateManager:
     def __init__(self, app):
         self.app = app
         self.events = Queue()
-        self.status = tk.StringVar(app, value=T('当前版本 {version}').format(version=APP_VERSION))
+        self.status = tk.StringVar(app)
+        self._set_status('当前版本 {version}', version=APP_VERSION)
         self.release = None
         self.busy = False
         self.manual = False
         self.installer = None
         self._poll_job = None
+
+    def _set_status(self, key, **params):
+        self._status_message = key, params
+        self.refresh_language()
+
+    def refresh_language(self) -> None:
+        """Update the status text using the active language."""
+        key, params = self._status_message
+        error_fields = params.get('error_fields')
+        if error_fields:
+            params = {'error': T(params['error']).format(**error_fields)}
+        self.status.set(T(key).format(**params))
 
     # ---------- lifecycle ----------
     def start(self):
@@ -66,7 +79,7 @@ class UpdateManager:
         if self.busy:
             return
         self.busy, self.manual = True, manual
-        self.status.set(T('正在检查更新…'))
+        self._set_status('正在检查更新…')
         self.work('checked', updater.check, APP_VERSION)
 
     def install(self):
@@ -88,7 +101,7 @@ class UpdateManager:
         if not messagebox.askyesno(T('更新并重启'), question, parent=self.app):
             return
         self.busy, self.manual = True, True
-        self.status.set(T('正在下载更新…'))
+        self._set_status('正在下载更新…')
         last = [0.0]
 
         def progress(done, total):
@@ -111,25 +124,27 @@ class UpdateManager:
             return  # the app is closing for the restart
         self._poll_job = self.app.after(100, self.poll)
 
-    def on_error(self, message):
+    def on_error(self, message, **error_fields):
         self.busy = False
         self.installer = None
-        self.status.set(T('更新失败：{error}').format(error=message))
+        self._set_status('更新失败：{error}', error=message, error_fields=error_fields)
         if self.manual:
+            if error_fields:
+                message = T(message).format(**error_fields)
             messagebox.showerror(T('更新'), message, parent=self.app)
         else:
-            self.status.set(T('当前版本 {version}').format(version=APP_VERSION))  # offline at start-up: stay quiet
+            self._set_status('当前版本 {version}', version=APP_VERSION)  # offline at start-up: stay quiet
 
     def on_checked(self, release):
         self.busy = False
         self.release = release
         self.app.show_update_button(release)
         if release is None:
-            self.status.set(T('当前版本 {version} 已是最新。').format(version=APP_VERSION))
+            self._set_status('当前版本 {version} 已是最新。', version=APP_VERSION)
             if self.manual:
                 messagebox.showinfo(T('更新'), T('已经是最新版本。'), parent=self.app)
             return
-        self.status.set(T('有新版本 {version} 可以更新。').format(version=release['version']))
+        self._set_status('有新版本 {version} 可以更新。', version=release['version'])
         if self.manual:
             self.install()
         else:
@@ -137,25 +152,25 @@ class UpdateManager:
 
     def on_progress(self, value):
         done, total = value
-        text = T('正在下载更新… {percent}%').format(percent=done * 100 // max(1, total))
-        self.status.set(text)
-        self.app.status(text, 'busy', timeout=None)
+        self._set_status('正在下载更新… {percent}%', percent=done * 100 // max(1, total))
+        self.app.status(self.status.get(), 'busy', timeout=None)
 
     def on_downloaded(self, package):
-        self.status.set(T('正在准备安装…'))
-        self.app.status(T('正在准备安装…'), 'busy', timeout=None)
+        self._set_status('正在准备安装…')
+        self.app.status(self.status.get(), 'busy', timeout=None)
         self.work('installer', updater.start_installer, package, self.release)
 
     def on_installer(self, value):
         process, ready = value
         self.installer = (process, ready, time.monotonic() + 180)
-        self.status.set(T('正在校验并准备替换…'))
+        self._set_status('正在校验并准备替换…')
 
     def watch_installer(self):
         process, ready, deadline = self.installer
         if ready.exists():
             (ready.parent / 'install-approved').write_text('approved')
-            self.app.status(T('正在重启以完成更新…'), 'busy', timeout=None)
+            self._set_status('正在重启以完成更新…')
+            self.app.status(self.status.get(), 'busy', timeout=None)
             self.app.update_idletasks()
             self.app.close()  # the installer waits for this process to exit, then swaps and restarts
             return True
@@ -166,5 +181,8 @@ class UpdateManager:
                 error = json.loads((ready.parent / 'result.json').read_text(encoding='utf-8')).get('error')
             except (OSError, ValueError):
                 error = None
-            self.on_error(error or T('安装程序没有准备好，详情见 {path}').format(path=ready.parent / 'installer.log'))
+            if error:
+                self.on_error(error)
+            else:
+                self.on_error('安装程序没有准备好，详情见 {path}', path=ready.parent / 'installer.log')
         return False

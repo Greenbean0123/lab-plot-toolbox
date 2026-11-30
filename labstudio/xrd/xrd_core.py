@@ -1,4 +1,8 @@
 """XRD stacked-pattern reading, plotting and data export (copied from XRD Plotter)."""
+from __future__ import annotations
+
+from functools import lru_cache
+from itertools import islice
 from pathlib import Path
 import sys
 import csv
@@ -14,6 +18,10 @@ from .card_formats import read_cif, read_xy, card_title, auto_formula_title
 from .card_cache import load_card
 
 
+_ANGLE_COLUMNS = ('twotheta', '2theta', 'two_theta')
+_INTENSITY_COLUMNS = ('yobs', 'obs', 'observed', 'intensity', 'counts', 'y')
+_BACKGROUND_COLUMNS = ('bkg', 'background', 'bg')
+_COMMENTS = ('#', '!', ';', '//', '*')
 
 def palette_colors(colors, count):
     """Repeat a user-defined ordered color list across sample patterns."""
@@ -27,37 +35,145 @@ def palette_colors(colors, count):
 
 
 def read_sample(path):
-    """Read ragged refinement CSV: only theta, observation and background are required."""
-    with open(path, encoding='utf-8-sig', newline='') as f:
-        reader = csv.reader(f)
-        header = [s.strip().lstrip('#').lower().replace(' ', '') for s in next(reader)]
-        def column(names):
-            for name in names:
-                if name in header:
-                    return header.index(name)
-            raise ValueError(f'{Path(path).name}: missing column {names}')
-        ix = column(['twotheta', '2theta', 'two_theta'])
-        iy = column(['yobs', 'obs', 'observed', 'intensity'])
-        ib = column(['bkg', 'background', 'bg'])
-        rows = []
-        for line, row in enumerate(reader, 2):
-            if not row or not any(s.strip() for s in row):
+    """Read angle/intensity data with an optional background column."""
+    resolved = Path(path).resolve()
+    stat = resolved.stat()
+    return dict(path=str(path), label=Path(path).stem,
+                **_read_sample(str(resolved), stat.st_mtime_ns, stat.st_size))
+
+
+def clear_sample_cache():
+    _read_sample.cache_clear()
+
+
+def _column(names, aliases):
+    return next((names.index(name) for name in aliases if name in names), None)
+
+
+def _preamble(stream):
+    for number, line in enumerate(stream, 1):
+        text = line.strip()
+        if not text:
+            continue
+        comment = text.startswith(_COMMENTS)
+        if comment:
+            text = text.lstrip('#!;/*').lstrip()
+        unquoted = ''.join(text.split('"')[::2])
+        delimiter = next((sep for sep in (',', ';', '\t') if sep in unquoted), None)
+        row = next(csv.reader([text], delimiter=delimiter)) if delimiter else text.split()
+        names = [name.strip().lstrip('#').lower().replace(' ', '') for name in row]
+        if not comment or (_column(names, _ANGLE_COLUMNS) is not None and
+                           _column(names, _INTENSITY_COLUMNS) is not None):
+            yield number, delimiter, row, names
+
+
+def _data_rows(stream, first_line, delimiter):
+    number = first_line
+    at_start = True
+
+    def lines():
+        nonlocal number, at_start
+        for number, line in enumerate(stream, first_line + 1):
+            if at_start and (not line.strip() or line.lstrip().startswith(_COMMENTS)):
                 continue
+            at_start = False
+            yield line
+
+    rows = csv.reader(lines(), delimiter=delimiter) if delimiter else (line.split() for line in lines())
+    for row in rows:
+        at_start = True  # Lines within a quoted CSV field belong to the current record.
+        if any(field.strip() for field in row):
+            yield number, row
+
+
+def _values(row, columns):
+    return [float(row[index]) for index in columns]
+
+
+@lru_cache(maxsize=64)
+def _read_sample(path, mtime_ns, size):
+    with open(path, encoding='utf-8-sig', newline='') as f:
+        rows = []
+        columns = (0, 1)
+        for number, delimiter, row, names in _preamble(f):
+            ix, iy = _column(names, _ANGLE_COLUMNS), _column(names, _INTENSITY_COLUMNS)
+            if ix is not None and iy is not None:
+                ib = _column(names, _BACKGROUND_COLUMNS)
+                columns = (ix, iy) if ib is None else (ix, iy, ib)
+                break
             try:
-                rows.append([float(row[i]) for i in (ix, iy, ib)])
+                rows.append(_values(row, columns))
+            except (ValueError, IndexError):
+                continue
+            break
+        else:
+            raise ValueError(f'{path}: need at least two finite data rows')
+        for line, row in _data_rows(f, number, delimiter):
+            try:
+                rows.append(_values(row, columns))
             except (ValueError, IndexError) as e:
                 raise ValueError(f'{Path(path).name}: invalid data on line {line}') from e
     a = np.asarray(rows, dtype=float)
     if a.ndim != 2 or len(a) < 2 or not np.isfinite(a).all():
         raise ValueError(f'{path}: need at least two finite data rows')
     a = a[np.argsort(a[:, 0], kind='stable')]
-    corrected = a[:, 1] - a[:, 2]
+    a.setflags(write=False)
+    obs = a[:, 1]
+    background = a[:, 2] if a.shape[1] == 3 else np.zeros_like(obs)
+    corrected = obs - background if a.shape[1] == 3 else obs.copy()
     maximum = float(corrected.max())
     if maximum <= 0:
         raise ValueError(f'{path}: max(obs - background) must be positive')
-    return dict(path=str(path), label=Path(path).stem, x=a[:, 0], obs=a[:, 1],
-                background=a[:, 2], corrected=corrected, normalized=corrected / maximum,
-                normalization_max=maximum)
+    normalized = corrected / maximum
+    for array in (background, corrected, normalized):
+        array.setflags(write=False)
+    return dict(x=a[:, 0], obs=obs, background=background, corrected=corrected,
+                normalized=normalized, normalization_max=maximum)
+
+
+def classify_xrd_file(path: str | Path) -> str | None:
+    """Choose the usual XRD import for a file without reading a whole scan."""
+    path = Path(path)
+    if not path.is_file() or path.name.lower() == 'readme.txt':
+        return None
+    extension = path.suffix.lower()
+    if extension in ('.pdf', '.cif'):
+        return 'card'
+    if extension in ('.txt', '.dat', '.asc'):
+        return 'sample'
+    if extension == '.xy':
+        return 'card' if any(mark in path.stem.lower() for mark in ('ref', 'card')) else 'sample'
+    if extension != '.csv':
+        return None
+    try:
+        with path.open(encoding='utf-8-sig', newline='') as stream:
+            for number, delimiter, row, names in islice(_preamble(stream), 105):
+                fields = set(names)
+                if fields.intersection((*_BACKGROUND_COLUMNS, 'yobs', 'obs', 'observed')):
+                    return 'sample'
+                if fields.intersection(('h', 'k', 'l', 'd')):
+                    return 'card'
+                angle, intensity = _column(names, _ANGLE_COLUMNS), _column(names, _INTENSITY_COLUMNS)
+                if angle is not None and intensity is not None:
+                    if names[intensity] != 'intensity':
+                        return 'sample'
+                    valid = 0
+                    for _, values in islice(_data_rows(stream, number, delimiter), 105):
+                        try:
+                            valid += np.isfinite(_values(values, (angle, intensity))).all()
+                        except (ValueError, IndexError):
+                            continue
+                        if valid >= 100:
+                            return 'sample'
+                    return 'card'
+                try:
+                    if np.isfinite(_values(row, (0, 1))).all():
+                        return 'sample'
+                except (ValueError, IndexError):
+                    continue
+    except (OSError, UnicodeError, csv.Error):
+        return None
+    return None
 
 
 def read_card(path, wavelength=1.54059, upper_angle=100):
@@ -74,8 +190,23 @@ def _parse_card(path, wavelength=1.54059, upper_angle=100):
         raise ValueError('Supported card formats: PDF, CSV, CIF and XY')
     if path.suffix.lower() == '.csv':
         with path.open(encoding='utf-8-sig', newline='') as f:
-            rows = list(csv.DictReader(f))
-        peaks = [[float(r['2theta']), float(r['intensity'])] for r in rows]
+            for first_line, delimiter, headings, names in _preamble(f):
+                ix, iy = _column(names, _ANGLE_COLUMNS), _column(names, ('intensity',))
+                if ix is not None and iy is not None:
+                    break
+            else:
+                raise ValueError(f'{path.name}: missing 2theta and intensity columns')
+            rows, peaks = [], []
+            for line, row in _data_rows(f, first_line, delimiter):
+                try:
+                    peaks.append(_values(row, (ix, iy)))
+                except (ValueError, IndexError) as e:
+                    raise ValueError(f'{path.name}: invalid data on line {line}') from e
+                record = dict.fromkeys(headings)
+                record.update(zip(headings, row))
+                if len(row) > len(headings):
+                    record[None] = row[len(headings):]
+                rows.append(record)
         return dict(path=str(path), label=auto_formula_title(path.stem), peaks=np.asarray(peaks), records=rows)
     records = {}
     texts = []
@@ -117,28 +248,35 @@ def _parse_card(path, wavelength=1.54059, upper_angle=100):
                 peaks=np.array([[r['2theta'], r['intensity']] for r in rows]))
 
 
-def make_figure(samples, cards, xmin=10, xmax=90, title='', color='#0000dd', spacing=1.35, dpi=400, width_cm=34.29, height_cm=None, xlabel='2θ (°)', ylabel='Intensity(a.u.)', wavelength=1.54059, display_order=None, frame_linewidth=1.0, pattern_linewidth=0.85, card_linewidth=0.85, reference_baseline_linewidth=0.45):
+def make_figure(samples, cards, xmin=10, xmax=90, title='', color='#0000dd', spacing=1.35, dpi=400, width_cm=34.29, height_cm=None, xlabel='2θ (°)', ylabel='Intensity(a.u.)', wavelength=1.54059, display_order=None, frame_linewidth=1.0, pattern_linewidth=0.85, card_linewidth=0.85, reference_baseline_linewidth=0.45, *, fig=None):
     for name, value in [('Frame', frame_linewidth), ('Pattern', pattern_linewidth),
                         ('Reference', card_linewidth), ('Reference baseline', reference_baseline_linewidth)]:
         if not np.isfinite(value) or value < 0:
             raise ValueError(f'{name} line width must be a finite, non-negative number (pt)')
     if not isinstance(dpi, (int, float)) or not np.isfinite(dpi) or dpi <= 0 or int(dpi) != dpi:
         raise ValueError('DPI must be a positive whole number')
-    if not samples and not cards:
-        fig = Figure(figsize=(width_cm / 2.54, height_cm / 2.54 if height_cm else 4.5), facecolor='white')
+    total = len(samples) + len(cards)
+    if total:
+        if xmax <= xmin or spacing < 1.05:
+            raise ValueError('Require xmax > xmin and spacing >= 1.05')
+        matplotlib.rcParams.update({'font.family': 'sans-serif', 'font.sans-serif': ['DejaVu Sans', 'Arial'],
+                                   'font.size': 12, 'svg.fonttype': 'none', 'pdf.fonttype': 42})
+        if not np.isfinite(width_cm) or width_cm <= 0:
+            raise ValueError('Image width must be positive (cm)')
+        if height_cm is not None and (not np.isfinite(height_cm) or height_cm <= 0):
+            raise ValueError('Image height must be positive (cm), or leave it blank for automatic height')
+        height_inches = height_cm / 2.54 if height_cm is not None else max(4.5, total * 1.12)
+    else:
+        height_inches = height_cm / 2.54 if height_cm else 4.5
+    if fig is None:
+        fig = Figure(figsize=(width_cm / 2.54, height_inches), facecolor='white')
+    else:
+        fig.clear()
+        fig.set_facecolor('white')
+        fig.set_size_inches(width_cm / 2.54, height_inches, forward=False)
+    if not total:
         fig.text(0.5, 0.5, 'No visible patterns', ha='center', va='center', color='#64748b', fontsize=14)
         return fig
-    if xmax <= xmin or spacing < 1.05:
-        raise ValueError('Require xmax > xmin and spacing >= 1.05')
-    matplotlib.rcParams.update({'font.family': 'sans-serif', 'font.sans-serif': ['DejaVu Sans', 'Arial'],
-                               'font.size': 12, 'svg.fonttype': 'none', 'pdf.fonttype': 42})
-    total = len(samples) + len(cards)
-    if not np.isfinite(width_cm) or width_cm <= 0:
-        raise ValueError('Image width must be positive (cm)')
-    if height_cm is not None and (not np.isfinite(height_cm) or height_cm <= 0):
-        raise ValueError('Image height must be positive (cm), or leave it blank for automatic height')
-    height_inches = height_cm / 2.54 if height_cm is not None else max(4.5, total * 1.12)
-    fig = Figure(figsize=(width_cm / 2.54, height_inches), facecolor='white')
     left = 0.08 if ylabel else 0.055
     ax = fig.add_axes([left, 0.14, 0.98 - left, 0.81])
     top_to_bottom = samples + cards

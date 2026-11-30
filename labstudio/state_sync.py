@@ -1,0 +1,190 @@
+"""Capture open work as plain data so views can be rebuilt in another language."""
+import json
+import re
+import tkinter as tk
+from copy import deepcopy
+from pathlib import Path
+
+from .i18n import T
+
+
+_FIELDS = {
+    'xrd': ('layers', 'palette', 'palette_index', 'match', 'startup_ids'),
+    'tem': ('files', 'settings', 'current', 'csv_path', 'view'),
+    'uvvis': ('spectra',),
+    'nmr': ('doc', 'items', 'history', 'future', '_saved', 'mode'),
+}
+_VARIABLES = {
+    'xrd': ('broaden_on', 'mark_peaks', 'match_sample'),
+    'tem': ('pdf',),
+    'uvvis': ('legend', 'grid_lines'),
+    'nmr': ('folder',),
+}
+
+
+def _startup_layers_edited(view):
+    from .xrd.xrd_core import read_card
+
+    order = []
+    for layer in view.layers:
+        if layer.get('color') or layer.get('style') or not layer.get('visible', True):
+            return True
+        path = Path(layer['path'])
+        order.append((layer['kind'] == 'card', path.parent != view.startup_folder, path.name.casefold()))
+        if layer['kind'] == 'sample':
+            short = re.search(r'\d+C', path.stem)
+            original = short.group() if short else path.stem
+        else:
+            try:
+                original = read_card(path)['label']
+            except Exception:
+                return True
+        if layer['label'] != original:
+            return True
+    return order != sorted(order)
+
+
+def has_unsaved_work(views: dict[str, tk.Widget]) -> bool:
+    tem, uvvis, nmr = (views.get(key) for key in ('tem', 'uvvis', 'nmr'))
+    if tem is not None and (tem.files or tem.csv_path):
+        return True
+    if uvvis is not None and uvvis.spectra:
+        return True
+    if nmr is not None and any(nmr.doc.get(key) for key in ('traces', 'assignments', 'peaks', 'structures')):
+        return True
+    xrd = views.get('xrd')
+    return bool(xrd is not None and xrd.layers and
+                (not xrd.layers_from_startup() or _startup_layers_edited(xrd)))
+
+
+def _values(variables):
+    return {key: variable.get() for key, variable in variables.items()}
+
+
+def _set_values(variables, values):
+    for key, value in values.items():
+        if key in variables and variables[key].get() != value:
+            variables[key].set(value)
+
+
+def capture_all_views(views: dict[str, tk.Widget]) -> dict[str, dict]:
+    snapshots = {}
+    for key, view in views.items():
+        if key not in _FIELDS:
+            continue
+        if key == 'tem' and view.current:
+            view.store()
+        state = {name: getattr(view, name) for name in _FIELDS[key]}
+        state.update({name: getattr(view, name).get() for name in _VARIABLES[key]})
+        if key != 'nmr':
+            state['vars'] = _values(view.vars)
+        if key == 'xrd':
+            state['phase_vars'] = _values(view.phase_vars)
+            state['loaded_defaults'] = True
+        elif key == 'tem':
+            state['csv_columns'] = view.column_widget.cget('values')
+            temp = Path(view.temp.name).resolve()
+            sources = [*view.files, view.csv_path] if view.csv_path else view.files
+            state['temp_sources'] = {
+                path: (path.resolve().relative_to(temp), path.read_bytes())
+                for path in sources if path.resolve().is_relative_to(temp) and path.is_file()
+            }
+        pages = getattr(view, 'pages', None)
+        if pages is not None:
+            state['page'] = pages.current
+        snapshots[key] = deepcopy(state)
+    return snapshots
+
+
+def restore_view_state(key: str, view: tk.Widget, snapshot: dict) -> None:
+    state = deepcopy(snapshot)
+    if key == 'tem' and state['temp_sources']:
+        _restore_tem_sources(view, state)
+    for name in _FIELDS[key]:
+        setattr(view, name, state[name])
+    for name in _VARIABLES[key]:
+        getattr(view, name).set(state[name])
+
+    if key in ('xrd', 'uvvis'):
+        _set_values(view.vars, state['vars'])
+        if key == 'xrd':
+            view.loaded_defaults = state['loaded_defaults']
+            _set_values(view.phase_vars, state['phase_vars'])
+            view.draw_palette()
+            view.refresh_tree()
+            if view.match is not None:
+                view.show_match()
+        else:
+            view.sync_range()
+            view.refresh_list()
+        if view._pending is not None:
+            view.after_cancel(view._pending)
+            view._pending = None
+        if key == 'xrd':
+            view.draw(quiet=True)
+        else:
+            view.update_plot(quiet=True)
+    elif key == 'tem':
+        _restore_tem(view, state)
+    elif key == 'nmr':
+        kinds = sorted({item['kind'] for item in view.items}, key=lambda kind: (kind == 'offline', kind))
+        view.kind_box.configure(values=[T('全部类型')] + [T('云端') if kind == 'offline' else kind for kind in kinds])
+        view.fill_items()
+        view.restore(json.dumps(state['doc']))
+        view._saved = state['_saved']
+        view.set_mode(state['mode'])
+
+    if state.get('page') is not None:
+        view.pages.select(state['page'], animate=False)
+
+
+def _restore_tem_sources(view, state):
+    # Closing a TEM view removes its temporary directory, including any demo inputs.
+    relocated = {}
+    for original, (relative, contents) in state['temp_sources'].items():
+        path = Path(view.temp.name) / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(contents)
+        relocated[original] = path
+        if str(original) in state['settings']:
+            state['settings'][str(path)] = state['settings'].pop(str(original))
+    state['files'] = [relocated.get(path, path) for path in state['files']]
+    for key in ('current', 'csv_path'):
+        state[key] = relocated.get(state[key], state[key])
+
+
+def _restore_tem(view, state):
+    view.listbox.delete(0, 'end')
+    for path in view.files:
+        view.listbox.insert('end', path.name)
+    if view.current in view.files:
+        view.listbox.selection_set(view.files.index(view.current))
+    if view.csv_path:
+        view.csv_label.configure(text=view.csv_path.name)
+        view.column_widget.configure(values=state['csv_columns'])
+
+    view.loading = True
+    view.settings = dict(state['settings'])
+    try:
+        _set_values(view.vars, state['vars'])
+        if view.view == 'original' and view.current:
+            try:
+                view.show_original()
+            except OSError as error:
+                view.fail(error, quiet=True)
+                view.draw_preview()
+        elif view.view == 'tem' and view.current:
+            view.refresh_tem(quiet=True)
+        elif view.view == 'distribution' and view.csv_path:
+            view.refresh_distribution(quiet=True)
+        else:
+            view.draw_preview()
+    finally:
+        # Rendering can update calibration fields and save them back into the image state.
+        view.loading = True
+        _set_values(view.vars, state['vars'])
+        view.loading = False
+        view.settings = state['settings']
+    if view.view != state['view']:
+        view.view = state['view']
+        view.draw_preview()

@@ -88,6 +88,20 @@ def export_formats(formats, allowed):
     return formats
 
 
+def planned_tem_outputs(path, args) -> tuple[Path, list[str], list[str]]:
+    """Validate output names and protect input files without opening the image."""
+    path = Path(path)
+    out = export_stem(args.output_dir, getattr(args, 'tem_name', None), path.stem+'_scalebar',
+                      {'.tif', '.tiff', '.png', '.pdf', '.svg'})
+    formats = export_formats(getattr(args, 'tem_formats', ['png', 'tif']), ['png', 'tif', 'pdf', 'svg'])
+    outputs = [f'{out}.{ext}' for ext in formats]
+    protected = {Path(p).resolve() for p in (getattr(args, 'protected_inputs', None) or getattr(args, 'tiff', None) or [])}
+    protected.add(path.resolve())
+    if any(Path(output).resolve() in protected for output in outputs):
+        raise ValueError('Output must differ from input')
+    return out, formats, outputs
+
+
 def progress(args, value, message):
     callback = getattr(args, 'progress', None)
     if callback:
@@ -238,13 +252,8 @@ def redraw(path, args, render_only=False):
         color = (color,)*3
     draw.rectangle((bx, by, bx+pixels-1, by+args.thickness-1), fill=color)
     draw.text((left+(bw-tw)/2-tb[0], ty-tb[1]), label, font=font, fill=color)
-    out = export_stem(args.output_dir, getattr(args, 'tem_name', None), path.stem+'_scalebar', {'.tif', '.tiff', '.png', '.pdf', '.svg'})
-    formats = export_formats(getattr(args, 'tem_formats', ['png', 'tif']), ['png', 'tif', 'pdf', 'svg'])
-    protected = {Path(p).resolve() for p in (getattr(args, 'protected_inputs', None) or getattr(args, 'tiff', None) or [])}
-    protected.add(path.resolve())
-    if any(Path(str(out)+'.'+extension).resolve() in protected for extension in formats):
-        raise ValueError('Output must differ from input')
-    report = {'input': str(path), 'output_stem': str(out), 'output_files': [str(out)+'.'+ext for ext in formats], 'nm_per_pixel': scale, 'calibration_source': source,
+    out, formats, outputs = planned_tem_outputs(path, args)
+    report = {'input': str(path), 'output_stem': str(out), 'output_files': outputs, 'nm_per_pixel': scale, 'calibration_source': source,
             'measured_original_bar_pixels': measured_pixels,
             'original_bar_nm': args.original_bar_nm, 'recognized_scale_text': recognized_text,
             'label_reader': label_reader,

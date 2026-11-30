@@ -2,7 +2,9 @@
 import copy
 import json
 import os
+import sys
 import tkinter as tk
+from pathlib import Path
 from tkinter import ttk, filedialog, messagebox
 
 from matplotlib.figure import Figure
@@ -10,11 +12,13 @@ from matplotlib.patches import Rectangle
 from matplotlib.transforms import ScaledTranslation
 
 from . import core
-from ..widgets import ToolLayout, Segmented, Form, PreviewSwitch, section, hint, button_row, ask_string, figure_canvas, fit_figure
+from ..widgets import (ToolLayout, Segmented, Form, PreviewSwitch, EmptyState, section, hint, button_row,
+                       ask_string, figure_canvas, fit_figure, mark_valid, enable_tree_reorder)
 from ..i18n import T, get_language
 
 KIND_ALL = '全部类型'
 COLOR_NAMES = list(core.PALETTE)
+NMR_PRESETS = list(core.PALETTE.items())
 NORM_TEXT = [('max', '每段按自身最大值'), ('common', '所有谱线共用一个比例'), ('peak', '按指定峰（如内标）')]
 PRESETS = [  # name, SMILES, highlighted atoms, atom notes
     ('Terminal alkene', 'C=C[*:1]', '0:orange, 1:blue', ''),
@@ -26,12 +30,14 @@ PRESETS = [  # name, SMILES, highlighted atoms, atom notes
     ('Selenoester', '[*:2]C(=O)[Se][*:1]', '3:pink', ''),
 ]
 MODES = [('move', '移动'), ('region', '上色'), ('peak', '字母'), ('integ', '积分'), ('ref', '定标'), ('break', '断轴')]
-MODE_HINTS = {'move': '拖动标签或谱线；Ctrl+滚轮缩放谱线；双击标签改文字',
-              'region': '在谱上横向拖动，添加上色区域',
-              'peak': '点击一个峰，添加字母标注',
-              'ref': '点击一个峰，输入它应有的化学位移',
-              'integ': '在谱上横向拖动，添加积分区间',
-              'break': '在谱上横向拖过不需要的区域，把它切掉（断轴）'}
+MODE_HINTS = {
+    'move': '拖动标签或谱线；⌘/Ctrl+滚轮缩放谱线；双击标签改文字' if sys.platform == 'darwin' else '拖动标签或谱线；Ctrl+滚轮缩放谱线；双击标签改文字',
+    'region': '在谱上横向拖动，添加上色区域',
+    'peak': '点击一个峰，添加字母标注',
+    'ref': '点击一个峰，输入它应有的化学位移',
+    'integ': '在谱上横向拖动，添加积分区间',
+    'break': '在谱上横向拖过不需要的区域，把它切掉（断轴）',
+}
 
 
 class NMRView(ttk.Frame):
@@ -44,9 +50,11 @@ class NMRView(ttk.Frame):
         self.items, self.meta = [], None
         self.history, self.future = [], []
         self._saved = json.dumps(self.doc)
-        self._pending = self._fit_job = None
+        self._pending = self._fit_job = self._init_scan_job = None
         self._loading = False
         self.mode, self.drag, self.selected_label = 'move', None, None
+        self.trace_widgets, self.fig_widgets = {}, {}
+        self._trace_controls, self._mark_controls, self._range_controls, self._norm_peak_controls = [], {}, [], []
         layout = ToolLayout(self, self.theme, T('NMR 谱图'),
                             T('读取 Bruker 数据并自动定标（1H、13C、DEPT、77Se 等）；在预览中拖动标签和谱线，导出出版级叠图'))
         layout.action(T('打开配置…'), self.load_doc)
@@ -64,15 +72,38 @@ class NMRView(ttk.Frame):
         folder = self.app.prefs.get('nmr_folder', '')
         if folder and os.path.isdir(folder):
             self.folder.set(folder)
-            self.after(300, self.scan)
+            self._init_scan_job = self.after(300, self.scan_async)
         self.update_plot()
+
+    def _cancel_init_scan(self):
+        if self._init_scan_job is not None:
+            self.after_cancel(self._init_scan_job)
+            self._init_scan_job = None
+
+    @staticmethod
+    def _set_group_enabled(widgets, enabled):
+        state = '!disabled' if enabled else 'disabled'
+        for w in widgets:
+            if w is None:
+                continue
+            if hasattr(w, 'set_enabled'):
+                w.set_enabled(enabled)
+            elif hasattr(w, 'entries'):
+                for e in w.entries:
+                    e.state([state])
+                    if not enabled:
+                        mark_valid(e, True)
+            else:
+                w.state([state])
+                if not enabled:
+                    mark_valid(w, True)
 
     # ================================================================== data page
     def build_data(self, page):
         body = section(page, T('数据文件夹'), first=True)
         self.folder = tk.StringVar(self, value='')
         ttk.Entry(body, textvariable=self.folder).pack(fill='x')
-        button_row(body, [(T('浏览…'), self.browse), (T('扫描'), self.scan)], pady=(8, 0))
+        button_row(body, [(T('浏览…'), self.browse), (T('扫描'), self.scan_async)], pady=(8, 0))
         row = ttk.Frame(body)
         row.pack(fill='x', pady=(self.theme.d(8), self.theme.d(4)))
         self.kind = tk.StringVar(self, value=T(KIND_ALL))
@@ -111,6 +142,8 @@ class NMRView(ttk.Frame):
         self.tree.bind('<<TreeviewSelect>>', lambda e: self.load_trace_form())
         self.tree.bind('<ButtonRelease-1>', self.tree_click)
         self.tree.bind('<Double-1>', lambda e: self.rename_trace() if self.tree.identify_column(e.x) == '#2' else None)
+        enable_tree_reorder(self.tree, self._on_traces_reordered, skip_columns=('#1',),
+                            on_delete=self.remove_trace, on_move_key=self.move_trace)
         button_row(body, [(T('上移'), lambda: self.move_trace(-1)), (T('下移'), lambda: self.move_trace(1)),
                           (T('移除'), self.remove_trace)], pady=(8, 0))
         form = Form(body, self.theme, label_width=10)
@@ -118,24 +151,46 @@ class NMRView(ttk.Frame):
         self.tflip = tk.BooleanVar(self, value=False)
         box = ttk.Frame(form)
         box.columnconfigure(0, weight=1)
-        ttk.Entry(box, textvariable=self.tv['shift'], width=8).grid(row=0, column=0, sticky='ew')
-        ttk.Button(box, text=T('自动'), command=self.auto_shift).grid(row=0, column=1, padx=(self.theme.d(6), 0))
+        shift_entry = ttk.Entry(box, textvariable=self.tv['shift'], width=8)
+        shift_entry.grid(row=0, column=0, sticky='ew')
+        self.trace_widgets['shift'] = shift_entry
+        auto_btn = ttk.Button(box, text=T('自动'), width=0, style='Compact.TButton', command=self.auto_shift)
+        auto_btn.grid(row=0, column=1, padx=(self.theme.d(6), 0))
         form.widget(T('ppm 平移'), box)
-        form.entry(T('纵向缩放'), self.tv['scale'])
-        form.entry(T('上下偏移'), self.tv['dy'])
-        form.widget(T('颜色'), ttk.Combobox(form, textvariable=self.tv['color'], values=COLOR_NAMES, width=10))
-        form.check(T('翻转相位'), self.tflip, self.trace_form_changed)
+        self.trace_widgets['scale'] = form.entry(T('纵向缩放'), self.tv['scale'])
+        self.trace_widgets['dy'] = form.entry(T('上下偏移'), self.tv['dy'])
+        color_ctl = form.color(T('颜色'), self.tv['color'], T('颜色'), presets=NMR_PRESETS, resolver=core.hexc)
+        flip_chk = form.check(T('翻转相位'), self.tflip, self.trace_form_changed)
+        self._trace_controls = [shift_entry, auto_btn, self.trace_widgets['scale'], self.trace_widgets['dy'], color_ctl, flip_chk]
         for v in self.tv.values():
             v.trace_add('write', lambda *_: self.trace_form_changed())
         self.ref_note = hint(body, '')
+        self.load_trace_form()
 
     def browse(self):
         folder = filedialog.askdirectory(title=T('选择 NMR 数据文件夹'), initialdir=self.folder.get() or None)
         if folder:
             self.folder.set(folder)
-            self.scan()
+            self.scan_async()
+
+    def _apply_scan_results(self, folder, items):
+        self.items = items
+        self.app.prefs.set('nmr_folder', folder)
+        kinds = sorted({i['kind'] for i in self.items}, key=lambda k: (k == 'offline', k))
+        self.kind_box.configure(values=[T(KIND_ALL)] + [T('云端') if k == 'offline' else k for k in kinds])
+        offline = sum(i['kind'] == 'offline' for i in self.items)
+        msg = T('找到 {n} 个一维实验').format(n=len(self.items) - offline)
+        if offline:
+            cloud_msg = (T('{n} 个在云端未下载（iCloud Drive：右键文件夹 → 现在下载）') if sys.platform == 'darwin'
+                         else T('{n} 个在云端未下载（OneDrive：右键文件夹 → 始终保留在此设备上）'))
+            msg += ' · ' + cloud_msg.format(n=offline)
+        self.scan_info.configure(text=msg)
+        self.fill_items()
+        self.app.status(msg, 'ok')
 
     def scan(self):
+        """Synchronous scan (kept deterministic for scripted callers and tests)."""
+        self._cancel_init_scan()
         folder = self.folder.get().strip()
         if not os.path.isdir(folder):
             self.app.status(T('文件夹不存在'), 'error')
@@ -144,19 +199,54 @@ class NMRView(ttk.Frame):
         self.config(cursor='watch')
         self.update_idletasks()
         try:
-            self.items = core.scan(folder)
+            items = core.scan(folder)
         finally:
             self.config(cursor='')
-        self.app.prefs.set('nmr_folder', folder)
-        kinds = sorted({i['kind'] for i in self.items}, key=lambda k: (k == 'offline', k))
-        self.kind_box.configure(values=[T(KIND_ALL)] + [T('云端') if k == 'offline' else k for k in kinds])
-        offline = sum(i['kind'] == 'offline' for i in self.items)
-        msg = T('找到 {n} 个一维实验').format(n=len(self.items) - offline)
-        if offline:
-            msg += ' · ' + T('{n} 个在云端未下载（OneDrive：右键文件夹 → 始终保留在此设备上）').format(n=offline)
-        self.scan_info.configure(text=msg)
-        self.fill_items()
-        self.app.status(msg, 'ok')
+        self._apply_scan_results(folder, items)
+
+    def scan_async(self):
+        """Background scan for interactive UI so large or cloud-synced folders never freeze the window."""
+        self._cancel_init_scan()
+        folder = self.folder.get().strip()
+        if not os.path.isdir(folder):
+            self.app.status(T('文件夹不存在'), 'error')
+            return
+        runner = getattr(self.app, 'tasks', None)
+        if runner is None:
+            self.scan()
+            return
+        self.app.status(T('正在扫描…'), 'busy', timeout=None)
+        runner.run(lambda token, f: core.scan(f), folder, key='nmr_scan',
+                   on_result=lambda items: self._apply_scan_results(folder, items),
+                   on_error=lambda err: self.app.status(str(err), 'error'))
+
+    def handle_drop(self, paths):
+        self._cancel_init_scan()
+        jsons, pdata_dirs, scan_roots = [], [], []
+        for p in paths:
+            p = Path(p)
+            if p.is_file() and p.suffix.lower() == '.json':
+                jsons.append(p)
+            elif p.is_dir():
+                if (p / '1r').is_file() and (p / 'procs').is_file():
+                    pdata_dirs.append(p)
+                elif (p / 'acqus').is_file() and (p / 'pdata' / '1' / '1r').is_file():
+                    pdata_dirs.append(p / 'pdata' / '1')
+                else:
+                    scan_roots.append(p)
+        if not (jsons or pdata_dirs or scan_roots):
+            return False
+        if jsons:
+            self._load_doc_path(jsons[0])
+        for pd in pdata_dirs:
+            try:
+                self.add_trace(str(pd))
+            except Exception as exc:
+                messagebox.showerror(T('部分谱图无法读取'), str(exc))
+        if scan_roots:
+            self.folder.set(str(scan_roots[0]))
+            self.scan_async()
+        return True
 
     def fill_items(self):
         tree = self.items_tree
@@ -178,7 +268,7 @@ class NMRView(ttk.Frame):
 
     def add_selected(self):
         chosen = [s for s in self.items_tree.selection() if s.startswith('i')]
-        if not chosen:  # a sample row: add all of its spectra of the shown type
+        if not chosen:
             for s in self.items_tree.selection():
                 chosen += [c for c in self.items_tree.get_children(s)]
         added, errors = 0, []
@@ -222,8 +312,18 @@ class NMRView(ttk.Frame):
                              values=('●' if t['visible'] else '○', t['label'], t['kind']))
         if select is not None and 0 <= select < len(self.doc['traces']):
             self.tree.selection_set(str(select))
+            self.tree.see(str(select))
         self.load_trace_form()
         self.refresh_integration()
+
+    def _on_traces_reordered(self, new_iids):
+        order = [int(i) for i in new_iids]
+        if order != list(range(len(self.doc['traces']))):
+            cur = self.current_trace()
+            self.doc['traces'] = [self.doc['traces'][i] for i in order]
+            new_sel = self.doc['traces'].index(cur) if cur in self.doc['traces'] else None
+            self.refresh_traces(new_sel)
+            self.commit()
 
     def current_trace(self):
         sel = self.tree.selection()
@@ -231,10 +331,12 @@ class NMRView(ttk.Frame):
 
     def load_trace_form(self):
         t = self.current_trace()
+        self._set_group_enabled(self._trace_controls, t is not None)
         self._loading = True
         try:
             for k in ('shift', 'scale', 'dy'):
                 self.tv[k].set('' if t is None else f'{t[k]:g}')
+                mark_valid(self.trace_widgets.get(k), True)
             self.tv['color'].set('' if t is None else t['color'])
             self.tflip.set(bool(t and t['flip']))
             self.ref_note.configure(text='' if t is None else T('定标：') + t['ref_note'] +
@@ -246,11 +348,17 @@ class NMRView(ttk.Frame):
         t = self.current_trace()
         if self._loading or t is None:
             return
-        try:
-            for k in ('shift', 'scale', 'dy'):
-                if self.tv[k].get().strip():
-                    t[k] = float(self.tv[k].get())
-        except ValueError:
+        ok = True
+        for k in ('shift', 'scale', 'dy'):
+            raw = self.tv[k].get().strip()
+            if raw:
+                try:
+                    t[k] = float(raw)
+                    mark_valid(self.trace_widgets.get(k), True)
+                except ValueError:
+                    mark_valid(self.trace_widgets.get(k), False)
+                    ok = False
+        if not ok:
             return
         if self.tv['color'].get().strip():
             t['color'] = self.tv['color'].get().strip()
@@ -261,16 +369,18 @@ class NMRView(ttk.Frame):
 
     def tree_click(self, event):
         row = self.tree.identify_row(event.y)
-        if row and self.tree.identify_column(event.x) == '#1':
-            t = self.doc['traces'][int(row)]
-            t['visible'] = not t['visible']
-            self.refresh_traces(int(row))
-            self.commit()
+        if row and self.tree.exists(row) and self.tree.identify_column(event.x) == '#1':
+            idx = int(row)
+            if idx < len(self.doc['traces']):
+                t = self.doc['traces'][idx]
+                t['visible'] = not t['visible']
+                self.refresh_traces(idx)
+                self.commit()
 
     def move_trace(self, delta):
         t = self.current_trace()
         if t is None:
-            return
+            return 'break'
         tr = self.doc['traces']
         i = tr.index(t)
         j = i + delta
@@ -278,6 +388,7 @@ class NMRView(ttk.Frame):
             tr[i], tr[j] = tr[j], tr[i]
             self.refresh_traces(j)
             self.commit()
+        return 'break'
 
     def remove_trace(self):
         t = self.current_trace()
@@ -309,32 +420,40 @@ class NMRView(ttk.Frame):
         body = section(page, T('上色区域'), first=True)
         self.atree = self.small_tree(body, (('label', T('标签'), 110), ('range', T('范围 (ppm)'), 110), ('color', T('颜色'), 70)))
         self.atree.bind('<<TreeviewSelect>>', lambda e: self.load_mark_form('a'))
+        self.atree.bind('<Delete>', lambda e: self.delete_mark('a'))
         button_row(body, [(T('添加'), self.add_assignment), (T('删除'), lambda: self.delete_mark('a'))], pady=(8, 0))
         form = Form(body, self.theme, label_width=10)
         self.av = {k: tk.StringVar(self) for k in ('label', 'hi', 'lo', 'color', 'sigma')}
         self.ab = {k: tk.BooleanVar(self, value=True) for k in ('header', 'show_range')}
-        form.entry(T('标签'), self.av['label'])
-        form.pair(T('范围 (ppm)'), self.av['hi'], self.av['lo'])
-        form.widget(T('颜色'), ttk.Combobox(form, textvariable=self.av['color'], values=COLOR_NAMES, width=10))
-        form.entry(T('阈值 (σ)'), self.av['sigma'])
-        form.check(T('顶部显示标签'), self.ab['header'], lambda: self.mark_form_changed('a'))
-        form.check(T('标签下显示范围'), self.ab['show_range'], lambda: self.mark_form_changed('a'))
+        self._mark_controls['a'] = [
+            form.entry(T('标签'), self.av['label']),
+            form.pair(T('范围 (ppm)'), self.av['hi'], self.av['lo']),
+            form.color(T('颜色'), self.av['color'], T('颜色'), presets=NMR_PRESETS, resolver=core.hexc),
+            form.entry(T('阈值 (σ)'), self.av['sigma']),
+            form.check(T('顶部显示标签'), self.ab['header'], lambda: self.mark_form_changed('a')),
+            form.check(T('标签下显示范围'), self.ab['show_range'], lambda: self.mark_form_changed('a')),
+        ]
         for v in self.av.values():
             v.trace_add('write', lambda *_: self.mark_form_changed('a'))
+        self.load_mark_form('a')
         hint(body, T('只有超过 σ × noise 的峰会被上色。也可以在预览上方选「上色区域」，直接在谱上拖动添加。下标写法：CH$_2$。'))
 
         body = section(page, T('字母峰'))
         self.ptree = self.small_tree(body, (('label', T('字母'), 60), ('ppm', 'ppm', 90), ('color', T('颜色'), 70)))
         self.ptree.bind('<<TreeviewSelect>>', lambda e: self.load_mark_form('p'))
+        self.ptree.bind('<Delete>', lambda e: self.delete_mark('p'))
         button_row(body, [(T('添加'), self.add_peak), (T('删除'), lambda: self.delete_mark('p'))], pady=(8, 0))
         form = Form(body, self.theme, label_width=10)
         self.pv = {k: tk.StringVar(self) for k in ('label', 'ppm', 'color', 'sigma')}
-        form.entry(T('字母'), self.pv['label'])
-        form.entry('ppm', self.pv['ppm'])
-        form.widget(T('颜色'), ttk.Combobox(form, textvariable=self.pv['color'], values=COLOR_NAMES, width=10))
-        form.entry(T('阈值 (σ)'), self.pv['sigma'])
+        self._mark_controls['p'] = [
+            form.entry(T('字母'), self.pv['label']),
+            form.entry('ppm', self.pv['ppm']),
+            form.color(T('颜色'), self.pv['color'], T('颜色'), presets=NMR_PRESETS, resolver=core.hexc),
+            form.entry(T('阈值 (σ)'), self.pv['sigma']),
+        ]
         for v in self.pv.values():
             v.trace_add('write', lambda *_: self.mark_form_changed('p'))
+        self.load_mark_form('p')
         hint(body, T('峰太弱或没有分辨开时不显示字母，避免误标。'))
 
         body = section(page, T('结构式'))
@@ -344,20 +463,24 @@ class NMRView(ttk.Frame):
             return
         self.stree = self.small_tree(body, (('title', T('标题'), 140), ('smiles', 'SMILES', 140)))
         self.stree.bind('<<TreeviewSelect>>', lambda e: self.load_mark_form('s'))
+        self.stree.bind('<Delete>', lambda e: self.delete_mark('s'))
         row = ttk.Frame(body)
         row.pack(fill='x', pady=(self.theme.d(8), 0))
         self.preset = tk.StringVar(self, value=PRESETS[0][0])
-        ttk.Combobox(row, textvariable=self.preset, values=[p[0] for p in PRESETS], state='readonly', width=16).pack(side='left')
-        ttk.Button(row, text=T('添加'), command=self.add_structure).pack(side='left', padx=(self.theme.d(6), 0))
-        ttk.Button(row, text=T('删除'), command=lambda: self.delete_mark('s')).pack(side='left', padx=(self.theme.d(6), 0))
+        ttk.Combobox(row, textvariable=self.preset, values=[p[0] for p in PRESETS], state='readonly', width=14).pack(side='left', fill='x', expand=True)
+        ttk.Button(row, text=T('添加'), width=0, style='Compact.TButton', command=self.add_structure).pack(side='left', padx=(self.theme.d(6), 0))
+        ttk.Button(row, text=T('删除'), width=0, style='Compact.TButton', command=lambda: self.delete_mark('s')).pack(side='left', padx=(self.theme.d(6), 0))
         form = Form(body, self.theme, label_width=10)
         self.sv = {k: tk.StringVar(self) for k in ('title', 'smiles', 'highlight', 'notes')}
-        form.entry(T('标题'), self.sv['title'])
-        form.entry('SMILES', self.sv['smiles'])
-        form.entry(T('高亮原子'), self.sv['highlight'])
-        form.entry(T('原子注释'), self.sv['notes'])
+        self._mark_controls['s'] = [
+            form.entry(T('标题'), self.sv['title']),
+            form.entry('SMILES', self.sv['smiles']),
+            form.entry(T('高亮原子'), self.sv['highlight']),
+            form.entry(T('原子注释'), self.sv['notes']),
+        ]
         for v in self.sv.values():
             v.trace_add('write', lambda *_: self.mark_form_changed('s'))
+        self.load_mark_form('s')
         hint(body, T("原子序号 = SMILES 中原子的顺序（从 0 开始）；[*:1]、[*:2] 画成 R、R'。高亮写法：0:orange, 1:blue。"))
 
     def small_tree(self, parent, columns):
@@ -366,7 +489,7 @@ class NMRView(ttk.Frame):
         tree = ttk.Treeview(frame, columns=[c[0] for c in columns], show='headings', height=4, selectmode='browse')
         for col, text, width in columns:
             tree.heading(col, text=text, anchor='w')
-            tree.column(col, width=self.theme.px(width), stretch=True)
+            tree.column(col, width=self.theme.px(width), minwidth=self.theme.px(min(width, 46)), stretch=True)
         tree.pack(fill='x')
         return tree
 
@@ -374,7 +497,7 @@ class NMRView(ttk.Frame):
         return {'a': self.doc['assignments'], 'p': self.doc['peaks'], 's': self.doc['structures']}[which]
 
     def mark_tree(self, which):
-        return {'a': self.atree, 'p': self.ptree, 's': self.stree}[which]
+        return getattr(self, {'a': 'atree', 'p': 'ptree', 's': 'stree'}[which], None)
 
     def refresh_marks(self, which, select=None):
         tree = self.mark_tree(which)
@@ -404,6 +527,7 @@ class NMRView(ttk.Frame):
 
     def load_mark_form(self, which):
         m = self.current_mark(which)
+        self._set_group_enabled(self._mark_controls.get(which, ()), m is not None)
         self._loading = True
         try:
             if which == 'a':
@@ -519,14 +643,18 @@ class NMRView(ttk.Frame):
                                             ('area', T('积分'), 70), ('value', T('相对值'), 70)))
         self.itree.configure(height=7, selectmode='extended')
         self.itree.bind('<<TreeviewSelect>>', lambda e: self.load_range_form())
+        self.itree.bind('<Delete>', lambda e: self.delete_ranges())
         button_row(body, [(T('设为参考'), self.set_ref_range), (T('合并'), self.merge_ranges),
                           (T('删除'), self.delete_ranges), (T('清空'), self.clear_ranges)], pady=(8, 0))
         form = Form(body, self.theme, label_width=11)
         self.rv = {'hi': tk.StringVar(self), 'lo': tk.StringVar(self), 'nuclei': tk.StringVar(self)}
-        form.pair(T('范围 (ppm)'), self.rv['hi'], self.rv['lo'])
-        form.entry(T('该信号的核数'), self.rv['nuclei'])
+        self._range_controls = [
+            form.pair(T('范围 (ppm)'), self.rv['hi'], self.rv['lo']),
+            form.entry(T('该信号的核数'), self.rv['nuclei']),
+        ]
         for v in self.rv.values():
             v.trace_add('write', lambda *_: self.range_form_changed())
+        self.load_range_form()
         body = section(page, T('参考与显示'))
         form = Form(body, self.theme, label_width=11)
         self.int_mode = tk.StringVar(self, value='H')
@@ -668,6 +796,7 @@ class NMRView(ttk.Frame):
 
     def load_range_form(self):
         sel = self.selected_ranges()
+        self._set_group_enabled(self._range_controls, len(sel) == 1)
         self._loading = True
         try:
             r = sel[0] if len(sel) == 1 else None
@@ -713,6 +842,8 @@ class NMRView(ttk.Frame):
 
     def delete_ranges(self):
         ids = {r['id'] for r in self.selected_ranges()}
+        if not ids:
+            return
         integ = self.integ()
         integ['ranges'] = [r for r in integ['ranges'] if r['id'] not in ids]
         if integ.get('ref') in ids:
@@ -817,8 +948,10 @@ class NMRView(ttk.Frame):
         form = Form(body, self.theme, label_width=10)
         box = ttk.Frame(form)
         box.columnconfigure(0, weight=1)
-        ttk.Entry(box, textvariable=v('segments'), width=10).grid(row=0, column=0, sticky='ew')
-        ttk.Button(box, text=T('自动'), command=self.auto_segments).grid(row=0, column=1, padx=(self.theme.d(6), 0))
+        seg_e = ttk.Entry(box, textvariable=v('segments'), width=10)
+        seg_e.grid(row=0, column=0, sticky='ew')
+        self.fig_widgets['segments'] = seg_e
+        ttk.Button(box, text=T('自动'), width=0, style='Compact.TButton', command=self.auto_segments).grid(row=0, column=1, padx=(self.theme.d(6), 0))
         form.widget(T('范围 (ppm)'), box)
         form.entry(T('刻度（可空）'), v('xticks'))
         form.entry(T('分段标题'), v('seg_headers'))
@@ -826,16 +959,15 @@ class NMRView(ttk.Frame):
                      '刻度和分段标题按段用 | 分开，例如 6.0 5.5 5.0 | 3.7 3.6。'))
         body = section(page, T('谱线'))
         form = Form(body, self.theme, label_width=11)
-        form.entry(T('谱线间距'), v('step'))
-        form.entry(T('线宽 (pt)'), v('lw'))
-        form.entry(T('削顶高度'), v('clip'))
-        form.entry(T('分段最大放大'), v('max_mag'))
-        form.entry(T('名称高度'), v('name_y'))
-        form.entry(T('顶部留白'), v('headroom'))
+        for key, label in (('step', T('谱线间距')), ('lw', T('线宽 (pt)')), ('clip', T('削顶高度')),
+                           ('max_mag', T('分段最大放大')), ('name_y', T('名称高度')), ('headroom', T('顶部留白'))):
+            self.fig_widgets[key] = form.entry(label, v(key))
         self.norm = tk.StringVar(self, value='max')
-        self.norm.trace_add('write', lambda *_: self.figure_form_changed())
+        self.norm.trace_add('write', lambda *_: (self._sync_norm_controls(), self.figure_form_changed()))
         form.choice(T('归一化'), self.norm, NORM_TEXT)
-        form.pair(T('参考峰 ppm ± 宽'), v('norm_ppm'), v('norm_width'), '±')
+        np_pair = form.pair(T('参考峰 ppm ± 宽'), v('norm_ppm'), v('norm_width'), '±')
+        self.fig_widgets['norm_ppm'], self.fig_widgets['norm_width'] = np_pair.entries
+        self._norm_peak_controls = [np_pair]
         self.signed = tk.BooleanVar(self, value=False)
         self.color_names = tk.BooleanVar(self, value=False)
         form.check(T('保留负峰（DEPT-135）'), self.signed, self.figure_form_changed)
@@ -848,17 +980,20 @@ class NMRView(ttk.Frame):
         form.entry(T('脚注'), v('footnote'))
         form.widget(T('字体'), ttk.Combobox(form, textvariable=v('font'), values=['Arial', 'Helvetica', 'Calibri', 'Times New Roman',
                                                                                     'DejaVu Sans'], width=10))
-        form.entry(T('字号 (pt)'), v('fs'))
+        self.fig_widgets['fs'] = form.entry(T('字号 (pt)'), v('fs'))
         hint(body, T('x 轴标题填 auto 按 nucleus 自动生成；上下标用 matplotlib 写法，例如 $^{13}$C、R$_2$Se$_2$。'))
         button_row(body, [(T('重置标签位置'), self.reset_offsets), (T('恢复隐藏的标签'), self.unhide)], pady=(8, 0))
         body = section(page, T('导出尺寸'))
         form = Form(body, self.theme, label_width=11)
-        form.pair(T('宽 × 高 (英寸)'), v('w'), v('h'), '×')
-        form.pair(T('左 / 右边界'), v('ml'), v('mr'), '/')
-        form.pair(T('下 / 上边界'), v('mb'), v('mt'), '/')
-        form.entry(T('分辨率 (DPI)'), v('dpi', '600'))
+        wh_pair = form.pair(T('宽 × 高 (英寸)'), v('w'), v('h'), '×')
+        self.fig_widgets['w'], self.fig_widgets['h'] = wh_pair.entries
+        lr_pair = form.pair(T('左 / 右边界'), v('ml'), v('mr'), '/')
+        self.fig_widgets['ml'], self.fig_widgets['mr'] = lr_pair.entries
+        bt_pair = form.pair(T('下 / 上边界'), v('mb'), v('mt'), '/')
+        self.fig_widgets['mb'], self.fig_widgets['mt'] = bt_pair.entries
+        self.fig_widgets['dpi'] = form.entry(T('分辨率 (DPI)'), v('dpi', '600'))
         if core.rdkit_available():
-            form.entry(T('结构栏宽度'), v('struct_frac'))
+            self.fig_widgets['struct_frac'] = form.entry(T('结构栏宽度'), v('struct_frac'))
         hint(body, T('单栏约 3.3 英寸，双栏约 7 英寸。边界是占整张图的比例（0–1）。'))
         self.sync_figure_form()
 
@@ -884,28 +1019,58 @@ class NMRView(ttk.Frame):
                 fv[k].set(f"{d['margins'][key]:g}")
             self.signed.set(d['signed'])
             self.color_names.set(d['color_names'])
+            self._sync_norm_controls()
+            for w in self.fig_widgets.values():
+                mark_valid(w, True)
         finally:
             self._loading = False
+
+    def _sync_norm_controls(self):
+        self._set_group_enabled(self._norm_peak_controls, self.norm.get() == 'peak')
 
     def figure_form_changed(self):
         if self._loading:
             return
         d, fv = self.doc, self.fv
+        ok = True
+        segs = []
         try:
-            segs = []
             for part in fv['segments'].get().replace('—', '–').split(','):
                 part = part.strip()
                 if not part:
                     continue
                 a, b = [float(x) for x in part.replace('–', ' ').replace(' -', ' ').replace(' to ', ' ').split()[:2]]
                 segs.append([max(a, b), min(a, b)])
-            nums = {k: float(fv[k].get()) for k in ('step', 'lw', 'clip', 'max_mag', 'name_y', 'headroom', 'fs', 'w', 'h',
-                                                   'ml', 'mr', 'mb', 'mt') if fv[k].get().strip()}
-            if 'struct_frac' in fv and fv['struct_frac'].get().strip():
-                nums['struct_frac'] = float(fv['struct_frac'].get())
+            mark_valid(self.fig_widgets.get('segments'), True)
+        except (ValueError, IndexError):
+            mark_valid(self.fig_widgets.get('segments'), False)
+            ok = False
+        nums = {}
+        num_keys = ['step', 'lw', 'clip', 'max_mag', 'name_y', 'headroom', 'fs', 'w', 'h', 'ml', 'mr', 'mb', 'mt']
+        if 'struct_frac' in fv:
+            num_keys.append('struct_frac')
+        for k in num_keys:
+            raw = fv[k].get().strip()
+            if raw:
+                try:
+                    nums[k] = float(raw)
+                    mark_valid(self.fig_widgets.get(k), True)
+                except ValueError:
+                    mark_valid(self.fig_widgets.get(k), False)
+                    ok = False
+        try:
             norm_ppm = float(fv['norm_ppm'].get()) if fv['norm_ppm'].get().strip() else None
-            norm_width = float(fv['norm_width'].get() or 2)
+            mark_valid(self.fig_widgets.get('norm_ppm'), True)
         except ValueError:
+            mark_valid(self.fig_widgets.get('norm_ppm'), False)
+            ok = False
+        try:
+            norm_width = float(fv['norm_width'].get() or 2)
+            mark_valid(self.fig_widgets.get('norm_width'), True)
+        except ValueError:
+            mark_valid(self.fig_widgets.get('norm_width'), False)
+            ok = False
+        if not ok:
             return
         if segs:
             d['segments'] = segs
@@ -945,30 +1110,39 @@ class NMRView(ttk.Frame):
 
     # ================================================================== preview
     def build_preview(self, parent):
-        top = ttk.Frame(parent, style='Preview.TFrame', padding=self.theme.pad(16, 10, 16, 0))
-        top.pack(fill='x')
-        short = {'ref': 'Ref.', 'break': 'Break', 'integ': 'Integral'}  # six buttons must fit beside the preview
+        top = ttk.Frame(parent, style='Preview.TFrame', padding=self.theme.pad(14, 10, 14, 0))
+        self.preview_top = top
+        short = {'ref': 'Ref.', 'break': 'Break', 'integ': 'Integral'}
         self.switch = PreviewSwitch(top, [(k, short.get(k, T(t)) if get_language() == 'en' else T(t)) for k, t in MODES],
                                     self.set_mode, self.theme)
-        for button in self.switch.buttons.values():  # fit each button to its text, not ttk's default width
-            button.configure(width=-max(4, len(button.cget('text')) + 1))
+        for button in self.switch.buttons.values():
+            button.configure(padding=(self.theme.px(7), self.theme.px(4)))
         self.switch.pack(side='left')
         self.switch.set('move')
-        ttk.Button(top, text='↶', width=3, style='PreviewTool.TButton', command=self.undo).pack(side='left', padx=(self.theme.d(10), 0))
-        ttk.Button(top, text='↷', width=3, style='PreviewTool.TButton', command=self.redo).pack(side='left')
+        undo_bar = ttk.Frame(top, style='Preview.TFrame')
+        undo_bar.pack(side='left', padx=(self.theme.d(4), 0))
+        for sym, cmd in (('↶', self.undo), ('↷', self.redo)):
+            b = ttk.Button(undo_bar, text=sym, width=0, style='PreviewTool.TButton', command=cmd)
+            b.configure(padding=(self.theme.px(6), self.theme.px(4)))
+            b.pack(side='left')
         info_row = ttk.Frame(parent, style='Preview.TFrame', padding=self.theme.pad(16, 6, 16, 0))
-        info_row.pack(fill='x')
+        self.preview_info_row = info_row
         self.mode_hint = tk.StringVar(self, value=T(MODE_HINTS['move']))
-        ttk.Label(info_row, textvariable=self.mode_hint, style='Preview.TLabel').pack(anchor='w')
+        mh = ttk.Label(info_row, textvariable=self.mode_hint, style='Preview.TLabel', wraplength=500, justify='left')
+        mh.pack(anchor='w', fill='x')
+        mh.bind('<Configure>', lambda e: mh.configure(wraplength=max(160, e.width - 4)))
         self.info = tk.StringVar(self, value='')
-        info = ttk.Label(info_row, textvariable=self.info, style='Preview.TLabel', wraplength=400)
-        info.pack(side='left', fill='x', expand=True)
-        info.bind('<Configure>', lambda e: info.configure(wraplength=max(200, e.width)))
+        info = ttk.Label(info_row, textvariable=self.info, style='Preview.TLabel', wraplength=400, justify='left')
+        info.pack(anchor='w', fill='x')
+        info.bind('<Configure>', lambda e: info.configure(wraplength=max(160, e.width - 4)))
         self.figure = Figure(figsize=(7.2, 5.0), dpi=100, facecolor='white')
         self.stage = ttk.Frame(parent, style='Preview.TFrame')
         self.stage.pack(fill='both', expand=True, padx=self.theme.px(16), pady=self.theme.px(12))
         self.canvas = figure_canvas(self.figure, self.stage)
-        self.empty = ttk.Label(self.stage, text=T('选择数据文件夹并扫描，然后双击实验加入图中'), style='PreviewEmpty.TLabel')
+        self.empty = EmptyState(
+            self.stage, self.theme, T('选择数据文件夹并扫描，然后双击实验加入图中'),
+            actions=[(T('浏览…'), self.browse, True), (T('打开配置…'), self.load_doc, False)],
+            icon=getattr(self.app, '_icon_sources', {}).get('nmr'))
         self.stage.bind('<Configure>', self.schedule_fit)
         for name, handler in (('button_press_event', self.on_press), ('motion_notify_event', self.on_motion),
                               ('button_release_event', self.on_release), ('scroll_event', self.on_scroll)):
@@ -978,11 +1152,11 @@ class NMRView(ttk.Frame):
             widget.bind(f'<{key}>', lambda e, dl=delta: self.nudge(dl, 1))
             widget.bind(f'<Shift-{key}>', lambda e, dl=delta: self.nudge(dl, 5))
         widget.bind('<Delete>', lambda e: self.hide_selected())
-        widget.bind('<Control-z>', lambda e: self.undo())
-        widget.bind('<Control-y>', lambda e: self.redo())
         widget.bind('<Escape>', lambda e: self.select_label(None))
 
     def paint(self):
+        for button in self.switch.buttons.values():
+            button.configure(padding=(self.theme.px(7), self.theme.px(4)))
         self.refresh_traces()
 
     def set_mode(self, mode):
@@ -1002,6 +1176,7 @@ class NMRView(ttk.Frame):
         self.schedule()
 
     def restore(self, snap):
+        self._cancel_init_scan()
         self.doc = json.loads(snap)
         self._saved = snap
         self.refresh_traces()
@@ -1025,17 +1200,26 @@ class NMRView(ttk.Frame):
     def schedule(self, *_):
         if self._pending is not None:
             self.after_cancel(self._pending)
-        self._pending = self.after(250, lambda: self.update_plot(quiet=True))
+        self._pending = self.after(220, lambda: self.update_plot(quiet=True))
 
     def update_plot(self, quiet=False):
         self._pending = None
         if not self.doc['traces']:
             self.meta = None
+            self.preview_top.pack_forget()
+            self.preview_info_row.pack_forget()
             self.figure.clear()
             self.canvas.draw_idle()
+            self.canvas.get_tk_widget().place_forget()
+            shadow = getattr(self.stage, '_shadow', None)
+            if shadow is not None and shadow.winfo_exists():
+                shadow.place_forget()
             self.empty.place(relx=.5, rely=.5, anchor='center')
             self.info.set('')
             return None
+        if not self.preview_top.winfo_ismapped():
+            self.preview_top.pack(fill='x', before=self.stage)
+            self.preview_info_row.pack(fill='x', before=self.stage)
         self.empty.place_forget()
         self.fit_preview(draw=False)
         try:
@@ -1076,12 +1260,12 @@ class NMRView(ttk.Frame):
             return
         if self._fit_job is not None:
             self.after_cancel(self._fit_job)
-        self._fit_job = self.after(150, self.refit)
+        self._fit_job = self.after(120, self.refit)
 
     def refit(self):
         self._fit_job = None
         if self.doc['traces']:
-            self.update_plot(quiet=True)  # text placement depends on the preview size
+            self.update_plot(quiet=True)
 
     def fit_preview(self, draw=True):
         w, h = self.doc['figsize']
@@ -1112,6 +1296,23 @@ class NMRView(ttk.Frame):
             best = min(self.meta['traces'].items(), key=lambda kv: kv[1]['off'])
         return best
 
+    def _effective_label_offset(self, artist):
+        """Include any automatic solvent-peak clearance on first drag so releasing never drops the label."""
+        lid = artist._nmr_id
+        offset = list(self.doc['offsets'].get(lid, [0, 0]))
+        if lid.startswith('name:') and lid not in self.doc['offsets'] and self.meta and self.meta['axes']:
+            tid = lid.partition(':')[2]
+            info = self.meta['traces'].get(tid)
+            if info is not None:
+                ax0 = self.meta['axes'][0]
+                expected_y = info['off'] + float(self.doc.get('name_y', 0.3))
+                actual_y = artist.get_position()[1]
+                if abs(actual_y - expected_y) > 1e-6:
+                    _, py0 = ax0.transData.transform((0, expected_y))
+                    _, py1 = ax0.transData.transform((0, actual_y))
+                    offset[1] += (py1 - py0) * 72 / self.figure.dpi
+        return offset
+
     def on_press(self, event):
         if self.meta is None or event.button != 1:
             return
@@ -1124,7 +1325,7 @@ class NMRView(ttk.Frame):
                     return
                 self.select_label(t._nmr_id, redraw=False)
                 self.drag = {'kind': 'label', 'artist': t, 'x': event.x, 'y': event.y,
-                             'offset': list(self.doc['offsets'].get(t._nmr_id, [0, 0])), 'base': t.get_transform()}
+                             'offset': self._effective_label_offset(t), 'base': t.get_transform()}
                 return
             k = self.spectrum_axis(event)
             if k is None or event.ydata is None:
@@ -1158,7 +1359,6 @@ class NMRView(ttk.Frame):
             dx = (event.x - d['x']) * 72 / self.figure.dpi
             dy = (event.y - d['y']) * 72 / self.figure.dpi
             t = d['artist']
-            # the stored transform already contains the old offset; add only the change
             t.set_transform(d['base'] + ScaledTranslation(dx / 72, dy / 72, self.figure.dpi_scale_trans))
             d['moved'] = (dx, dy)
             self.canvas.draw_idle()
@@ -1171,7 +1371,7 @@ class NMRView(ttk.Frame):
         elif d['kind'] in ('region', 'break', 'integ') and event.inaxes is self.meta['axes'][d['k']] and event.xdata is not None:
             x0, x1 = sorted([d['x0'], event.xdata])
             span = d['span']
-            if hasattr(span, 'set_width'):  # matplotlib >= 3.9 returns a Rectangle
+            if hasattr(span, 'set_width'):
                 span.set_x(x0)
                 span.set_width(x1 - x0)
             else:
@@ -1189,7 +1389,7 @@ class NMRView(ttk.Frame):
                 self.doc['offsets'][d['artist']._nmr_id] = [round(ox + d['moved'][0], 1), round(oy + d['moved'][1], 1)]
                 self.commit()
             else:
-                self.update_plot(quiet=True)  # show the selection box
+                self.update_plot(quiet=True)
         elif d['kind'] == 'trace':
             if abs(d.get('delta', 0)) > 1e-3:
                 tr = next(t for t in self.doc['traces'] if t['id'] == d['id'])
@@ -1220,13 +1420,15 @@ class NMRView(ttk.Frame):
 
     def on_scroll(self, event):
         gui = getattr(event, 'guiEvent', None)
-        ctrl = bool(gui is not None and getattr(gui, 'state', 0) & 0x4) or (event.key or '').startswith('control')
+        mod_mask = (0x4 | 0x8 | 0x10) if sys.platform == 'darwin' else 0x4
+        ctrl = bool(gui is not None and getattr(gui, 'state', 0) & mod_mask) or (event.key or '').startswith(('control', 'cmd', 'super'))
         if not ctrl or self.spectrum_axis(event) is None or event.ydata is None:
             return
         found = self.trace_at(event.ydata)
         if found:
             tr = next(t for t in self.doc['traces'] if t['id'] == found[0])
-            tr['scale'] = round(min(50, max(0.05, tr['scale'] * (1.12 if event.button == 'up' else 1 / 1.12))), 3)
+            step_rate = 1.04 if sys.platform == 'darwin' else 1.12
+            tr['scale'] = round(min(50, max(0.05, tr['scale'] * (step_rate if event.button == 'up' else 1 / step_rate))), 3)
             self.load_trace_form()
             self.app.status(T('{name} 纵向缩放 {scale}×').format(name=tr['label'], scale=f"{tr['scale']:.2f}"))
             self.commit()
@@ -1240,8 +1442,9 @@ class NMRView(ttk.Frame):
     def nudge(self, delta, step):
         lid = self.selected_label
         if lid:
-            o = self.doc['offsets'].get(lid, [0, 0])
-            self.doc['offsets'][lid] = [o[0] + delta[0] * step, o[1] + delta[1] * step]
+            artist = next((t for t in (self.meta['labels'] if self.meta else ()) if t._nmr_id == lid), None)
+            o = self._effective_label_offset(artist) if artist is not None else list(self.doc['offsets'].get(lid, [0, 0]))
+            self.doc['offsets'][lid] = [round(o[0] + delta[0] * step, 1), round(o[1] + delta[1] * step, 1)]
             self.commit()
         return 'break'
 
@@ -1319,13 +1522,15 @@ class NMRView(ttk.Frame):
 
     def load_doc(self):
         path = filedialog.askopenfilename(title=T('打开配置'), filetypes=[(T('NMR 图配置'), '*.json'), (T('所有文件'), '*.*')])
-        if not path:
-            return
+        if path:
+            self._load_doc_path(path)
+
+    def _load_doc_path(self, path):
         try:
             with open(path, encoding='utf-8') as f:
                 doc = core.default_doc() | json.load(f)
             for t in doc['traces']:
-                core.read_bruker(t['path'])  # fail now, with a clear message, if a spectrum moved
+                core.read_bruker(t['path'])
         except Exception as exc:
             messagebox.showerror(T('打开失败'), str(exc))
             return
@@ -1368,6 +1573,7 @@ class NMRView(ttk.Frame):
         self.update_plot()
 
     def close(self):
+        self._cancel_init_scan()
         for job in (self._pending, self._fit_job):
             if job is not None:
                 self.after_cancel(job)

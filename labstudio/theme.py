@@ -4,6 +4,7 @@ Plain ttk draws square, flat widgets. Here every button, field, card, checkbox a
 anti-aliased image element generated with Pillow at the screen's DPI. On a theme change the same images are
 repainted in place, so styles never need to be recreated.
 """
+import math
 import sys
 import tkinter as tk
 from tkinter import ttk
@@ -20,7 +21,7 @@ PALETTES = {
         accent='#2c73de', accent_hover='#2462c2', accent_soft='#ebf2fc', accent_text='#ffffff',
         primary='#1b1b18', primary_hover='#3a3a36', primary_text='#ffffff',
         image_bg='#1b1b18', sidebar='#efefed', sidebar_hover='#e6e6e3', sidebar_active='#ffffff',
-        sidebar_text='#4a4a45', sidebar_title='#1b1b18', sidebar_muted='#8c8c85',
+        sidebar_text='#4a4a45', sidebar_title='#1b1b18', sidebar_muted='#8c8c85', seg_active='#ffffff',
         danger='#c4442a', success='#2b7649', warning='#b07400', shadow=(27, 27, 24, 26),
     ),
     'dark': dict(
@@ -29,7 +30,7 @@ PALETTES = {
         accent='#5a92e5', accent_hover='#78a7ec', accent_soft='#1d2a3d', accent_text='#ffffff',
         primary='#ececea', primary_hover='#ffffff', primary_text='#1b1b18',
         image_bg='#121211', sidebar='#161615', sidebar_hover='#222220', sidebar_active='#2c2c2a',
-        sidebar_text='#c2c2bc', sidebar_title='#ececea', sidebar_muted='#6a6a64',
+        sidebar_text='#c2c2bc', sidebar_title='#ececea', sidebar_muted='#6a6a64', seg_active='#3a3a36',
         danger='#ef6e55', success='#4fb37a', warning='#d9a23a', shadow=(0, 0, 0, 90),
     ),
 }
@@ -58,12 +59,7 @@ def rgba(color, alpha=255):
     return tuple(int(color[i:i + 2], 16) for i in (0, 2, 4)) + (alpha,)
 
 
-def rounded(size, radius, fill=None, outline=None, width=1, shadow=None, inset=0, accent_bar=None):
-    """Anti-aliased rounded rectangle on a transparent canvas.
-
-    shadow: (rgba, blur_px, offset_y) drawn under the shape; inset leaves room for it around the shape.
-    accent_bar: (color, width_px) vertical bar at the left edge (selected navigation item).
-    """
+def _render_rounded_raw(size, radius, fill=None, outline=None, width=1, shadow=None, inset=0, accent_bar=None):
     w, h = size
     im = Image.new('RGBA', (w * SS, h * SS), (0, 0, 0, 0))
     box = (inset * SS, inset * SS, (w - inset) * SS - 1, (h - inset) * SS - 1)
@@ -80,6 +76,36 @@ def rounded(size, radius, fill=None, outline=None, width=1, shadow=None, inset=0
         color, bar = accent_bar
         draw.rounded_rectangle((box[0], box[1] + radius * SS, box[0] + bar * SS, box[3] - radius * SS), bar * SS // 2, fill=rgba(color))
     return im.resize((w, h), Image.Resampling.LANCZOS)
+
+
+def rounded(size, radius, fill=None, outline=None, width=1, shadow=None, inset=0, accent_bar=None):
+    """Anti-aliased rounded rectangle on a transparent canvas.
+
+    Large 9-slice tiles (e.g. 450x450 cards and 230x230 button bodies) supersample only their corners and
+    edges, then expand the uniform middle strips — ~30x faster at high DPI while pixel-identical at corners.
+    """
+    w, h = size
+    blur_pad = math.ceil(shadow[1] * 3.5 + abs(shadow[2])) if shadow else 0
+    edge = math.ceil(radius + inset + blur_pad + width + 3)
+    band = 4
+    mw = 2 * edge + band if (accent_bar is None and w > 2 * edge + band + 8) else w
+    mh = 2 * edge + band if (accent_bar is None and h > 2 * edge + band + 8) else h
+    small = _render_rounded_raw((mw, mh), radius, fill, outline, width, shadow, inset, accent_bar)
+    if (mw, mh) == (w, h):
+        return small
+    if mw < w:
+        wide = Image.new('RGBA', (w, mh), (0, 0, 0, 0))
+        wide.paste(small.crop((0, 0, edge, mh)), (0, 0))
+        wide.paste(small.crop((edge, 0, edge + band, mh)).resize((w - 2 * edge, mh), Image.Resampling.NEAREST), (edge, 0))
+        wide.paste(small.crop((mw - edge, 0, mw, mh)), (w - edge, 0))
+        small = wide
+    if mh < h:
+        tall = Image.new('RGBA', (w, h), (0, 0, 0, 0))
+        tall.paste(small.crop((0, 0, w, edge)), (0, 0))
+        tall.paste(small.crop((0, edge, w, edge + band)).resize((w, h - 2 * edge), Image.Resampling.NEAREST), (0, edge))
+        tall.paste(small.crop((0, mh - edge, w, mh)), (0, h - edge))
+        small = tall
+    return small
 
 
 class Theme:
@@ -104,6 +130,8 @@ class Theme:
         self.style = ttk.Style(root)
         self.style.theme_use('clam')
         self.images = {}
+        self._shape_cache = {}
+        self._applied_shape_key = None
         self.elements_ready = False
 
     @property
@@ -156,7 +184,7 @@ class Theme:
         c, d = self.c, self.d
         r = d(8)
         # ttk tiles the stretchable centre of an image element. A tiny centre means thousands of alpha-blended
-        # draws per card (a page took ~45 s to appear); a large centre keeps it to a handful.
+        # draws per card; a large centre keeps it to a handful.
         n = 2 * r + 200
         clear = None
         shapes = {}
@@ -173,7 +201,7 @@ class Theme:
             'Accent': (box(c['primary']), box(c['primary_hover']), box(c['primary_hover']), box(c['strong_border'])),
             'Ghost': (box(clear), box(c['hover']), box(c['strong_border']), box(clear)),
             'Seg': (box(clear), box(c['hover']), box(c['hover']), box(clear)),
-            'SegActive': (box(c['surface'], **raised),) * 4,
+            'SegActive': (box(c['seg_active'], c['strong_border'] if self.mode == 'dark' else None, **raised),) * 4,
             'Nav': (box(clear), box(c['sidebar_hover']), box(c['sidebar_hover']), box(clear)),
             'NavActive': (box(c['sidebar_active'], **raised),) * 4,
             'SidebarBtn': (box(c['sidebar_hover']), box(c['hover']), box(c['hover']), box(c['sidebar_hover'])),
@@ -181,11 +209,12 @@ class Theme:
         for key, images in variants.items():
             for state, im in zip(('normal', 'hover', 'pressed', 'disabled'), images):
                 shapes[f'{key}.{state}'] = im
-        # Fields
+        # Fields (including Invalid outline for live form feedback)
         shapes['Field.normal'] = box(c['field'])
         shapes['Field.hover'] = box(c['hover'])
         shapes['Field.focus'] = box(c['field'], c['accent'], width=1.5)
         shapes['Field.disabled'] = box(c['subtle'])
+        shapes['Field.invalid'] = box(c['field'], c['danger'], width=1.5)
         shapes['SideField.normal'] = box(c['sidebar_hover'])
         shapes['SideField.hover'] = box(c['hover'])
         # Containers: flat panels with a hairline edge, no drop shadow.
@@ -212,8 +241,8 @@ class Theme:
         ImageDraw.Draw(chevron).line([(a * SS * .3, a * SS * .42), (a * SS * .5, a * SS * .62), (a * SS * .7, a * SS * .42)],
                                      fill=rgba(c['muted']), width=round(1.6 * self.dpi * SS), joint='curve')
         shapes['Chevron'] = chevron.resize((a, a), Image.Resampling.LANCZOS)
-        side = chevron.copy()
-        side.putdata([(*rgba(c['sidebar_text'])[:3], p[3]) for p in side.getdata()])
+        side = Image.new('RGBA', chevron.size, (*rgba(c['sidebar_text'])[:3], 0))
+        side.putalpha(chevron.getchannel('A'))
         shapes['SideChevron'] = side.resize((a, a), Image.Resampling.LANCZOS)
         # Variants that sit on a different background need their own copy (see flattening below).
         for new, old in (('HeadAccent', 'Accent'), ('CanvasGhost', 'Ghost')):
@@ -222,14 +251,23 @@ class Theme:
         shapes['CardTrack'] = shapes['Track']
         shapes['PageThumb.normal'], shapes['PageThumb.hover'] = shapes['Thumb.normal'], shapes['Thumb.hover']
         # Pre-composite every shape onto the colour it always sits on. Opaque images are drawn with a plain blit;
-        # images with transparency are blended in software by Tk on every repaint, which made switching pages stutter.
+        # images with transparency are blended in software by Tk on every repaint.
         backgrounds = {'Btn': 'surface', 'HeadBtn': 'canvas', 'Accent': 'surface', 'HeadAccent': 'canvas',
                        'Ghost': 'surface', 'CanvasGhost': 'canvas', 'Seg': 'subtle', 'SegActive': 'subtle',
                        'Nav': 'sidebar', 'NavActive': 'sidebar', 'SidebarBtn': 'sidebar', 'Field': 'surface',
                        'SideField': 'sidebar', 'Card': 'canvas', 'Track': 'canvas', 'CardTrack': 'surface',
                        'ListField': 'surface', 'Check': 'surface', 'Thumb': 'surface', 'PageThumb': 'canvas',
                        'Chevron': 'field', 'SideChevron': 'sidebar_hover'}
-        return {name: self.flat(im, backgrounds[name.split('.')[0]]) for name, im in shapes.items()}
+        # Deduplicate identical source RGBA + background pairs before flattening.
+        flat_memo = {}
+        out = {}
+        for name, im in shapes.items():
+            bg = backgrounds[name.split('.')[0]]
+            memo_key = (id(im), bg)
+            if memo_key not in flat_memo:
+                flat_memo[memo_key] = self.flat(im, bg)
+            out[name] = flat_memo[memo_key]
+        return out
 
     def flat(self, image, background):
         """Composite an RGBA image onto a palette colour, giving an opaque RGB image."""
@@ -252,6 +290,9 @@ class Theme:
             element(f'{key}.bg', key, r + 2)
         s.element_create('Field.bg', 'image', img['Field.normal'], ('disabled', img['Field.disabled']),
                          ('focus', img['Field.focus']), ('active', img['Field.hover']), border=r + 2, padding=self.d(2), sticky='nsew',
+                         width=2 * r + 6, height=2 * r + 6)
+        s.element_create('FieldInvalid.bg', 'image', img['Field.invalid'], ('disabled', img['Field.disabled']),
+                         ('focus', img['Field.invalid']), ('active', img['Field.invalid']), border=r + 2, padding=self.d(2), sticky='nsew',
                          width=2 * r + 6, height=2 * r + 6)
         s.element_create('SideField.bg', 'image', img['SideField.normal'], ('active', img['SideField.hover']), border=r + 2,
                          padding=self.d(2), sticky='nsew', width=2 * r + 6, height=2 * r + 6)
@@ -276,24 +317,26 @@ class Theme:
         def button_layout(element_name):
             return [(element_name, {'sticky': 'nsew', 'children': [
                 ('Button.padding', {'sticky': 'nsew', 'children': [('Button.label', {'sticky': 'nsew'})]})]})]
-        styles = {'TButton': 'Btn', 'Head.TButton': 'HeadBtn', 'Accent.TButton': 'Accent', 'HeadAccent.TButton': 'HeadAccent',
-                  'Ghost.TButton': 'Ghost', 'PreviewTool.TButton': 'CanvasGhost', 'Seg.TButton': 'Seg', 'SegActive.TButton': 'SegActive',
-                  'PreviewSeg.TButton': 'Seg', 'PreviewSegActive.TButton': 'SegActive', 'Nav.TButton': 'Nav',
-                  'NavActive.TButton': 'NavActive', 'SidebarSmall.TButton': 'SidebarBtn', 'NavIcon.TButton': 'Nav',
-                  'NavIconActive.TButton': 'NavActive', 'SideToggle.TButton': 'Nav'}
+        styles = {'TButton': 'Btn', 'Compact.TButton': 'Btn', 'Head.TButton': 'HeadBtn', 'Accent.TButton': 'Accent',
+                  'HeadAccent.TButton': 'HeadAccent', 'Ghost.TButton': 'Ghost', 'PreviewTool.TButton': 'CanvasGhost',
+                  'Seg.TButton': 'Seg', 'SegActive.TButton': 'SegActive', 'PreviewSeg.TButton': 'Seg',
+                  'PreviewSegActive.TButton': 'SegActive', 'Nav.TButton': 'Nav', 'NavActive.TButton': 'NavActive',
+                  'SidebarSmall.TButton': 'SidebarBtn', 'NavIcon.TButton': 'Nav', 'NavIconActive.TButton': 'NavActive',
+                  'SideToggle.TButton': 'Nav'}
         for style, key in styles.items():
             s.layout(style, button_layout(f'{key}.bg'))
         s.layout('Link.TButton', [('Button.padding', {'sticky': 'nsew', 'children': [('Button.label', {'sticky': 'nsew'})]})])
-        s.layout('TEntry', [('Field.bg', {'sticky': 'nsew', 'children': [
-            ('Entry.padding', {'sticky': 'nsew', 'children': [('Entry.textarea', {'sticky': 'nsew'})]})]})])
+        for prefix, bg in (('', 'Field.bg'), ('Invalid.', 'FieldInvalid.bg')):
+            s.layout(f'{prefix}TEntry', [(bg, {'sticky': 'nsew', 'children': [
+                ('Entry.padding', {'sticky': 'nsew', 'children': [('Entry.textarea', {'sticky': 'nsew'})]})]})])
+            s.layout(f'{prefix}TSpinbox', [(bg, {'sticky': 'nsew', 'children': [
+                ('null', {'side': 'right', 'sticky': '', 'children': [
+                    ('Spinbox.uparrow', {'side': 'top', 'sticky': 'e'}), ('Spinbox.downarrow', {'side': 'bottom', 'sticky': 'e'})]}),
+                ('Spinbox.padding', {'sticky': 'nsew', 'children': [('Spinbox.textarea', {'sticky': 'nsew'})]})]})])
         for prefix, field, arrow in (('', 'Field.bg', 'Chevron.downarrow'), ('Sidebar.', 'SideField.bg', 'SideChevron.downarrow')):
             s.layout(f'{prefix}TCombobox', [(field, {'sticky': 'nsew', 'children': [
                 (arrow, {'side': 'right', 'sticky': 'ns'}),
                 ('Combobox.padding', {'expand': '1', 'sticky': 'nsew', 'children': [('Combobox.textarea', {'sticky': 'nsew'})]})]})])
-        s.layout('TSpinbox', [('Field.bg', {'sticky': 'nsew', 'children': [
-            ('null', {'side': 'right', 'sticky': '', 'children': [
-                ('Spinbox.uparrow', {'side': 'top', 'sticky': 'e'}), ('Spinbox.downarrow', {'side': 'bottom', 'sticky': 'e'})]}),
-            ('Spinbox.padding', {'sticky': 'nsew', 'children': [('Spinbox.textarea', {'sticky': 'nsew'})]})]})])
         for kind in ('Checkbutton', 'Radiobutton'):
             s.layout(f'T{kind}', [(f'{kind}.padding', {'sticky': 'nsew', 'children': [
                 ('Check.indicator', {'side': 'left', 'sticky': ''}),
@@ -315,13 +358,21 @@ class Theme:
     def apply(self):
         c, s, px, d = self.c, self.style, self.px, self.d
         for name, size in self.base_sizes.items():
-            self.fonts[name].configure(size=max(7, round(size * self.factor)))
+            target_size = max(7, round(size * self.factor))
+            if self.fonts[name].cget('size') != target_size:
+                self.fonts[name].configure(size=target_size)
         f = self.fonts
-        shapes = self._shapes()
-        images = {name: self.image(name, im) for name, im in shapes.items()}
-        if not self.elements_ready:
-            self._create_elements(images)
-            self.elements_ready = True
+        shape_key = (self.mode, self.dpi)
+        if shape_key != self._applied_shape_key or not self.elements_ready:
+            if shape_key not in self._shape_cache:
+                self._shape_cache[shape_key] = self._shapes()
+            shapes = self._shape_cache[shape_key]
+            images = {name: self.image(name, im) for name, im in shapes.items()}
+            if not self.elements_ready:
+                self._create_elements(images)
+                self.elements_ready = True
+            self.paint_icons()
+            self._applied_shape_key = shape_key
         flat = dict(bordercolor=c['surface'], lightcolor=c['surface'], darkcolor=c['surface'])
         s.configure('.', background=c['surface'], foreground=c['text'], font=f['body'], troughcolor=c['surface'],
                     focuscolor=c['accent'], selectbackground=c['accent_soft'], selectforeground=c['text'],
@@ -354,8 +405,9 @@ class Theme:
         for kind in ('ok', 'error', 'busy'):
             s.configure(f'Status{kind.title()}.TLabel', background=c['canvas'], foreground=c['text'], font=f['small'], padding=(px(6), px(6)))
         # Buttons: the image is the body; 'background' is the colour around its rounded corners.
-        base = dict(relief='flat', focusthickness=0, anchor='center', padding=(px(14), px(6)))
-        for style, bg, fg in (('TButton', 'surface', 'text'), ('Head.TButton', 'canvas', 'text'), ('Accent.TButton', 'surface', 'primary_text'),
+        base = dict(relief='flat', focusthickness=0, anchor='center', padding=(px(12), px(6)))
+        for style, bg, fg in (('TButton', 'surface', 'text'), ('Compact.TButton', 'surface', 'text'),
+                              ('Head.TButton', 'canvas', 'text'), ('Accent.TButton', 'surface', 'primary_text'),
                               ('HeadAccent.TButton', 'canvas', 'primary_text'), ('Ghost.TButton', 'surface', 'muted'),
                               ('PreviewTool.TButton', 'canvas', 'muted'), ('Seg.TButton', 'subtle', 'muted'),
                               ('SegActive.TButton', 'subtle', 'text'), ('PreviewSeg.TButton', 'subtle', 'muted'),
@@ -363,6 +415,7 @@ class Theme:
             s.configure(style, background=c[bg], foreground=c[fg], **base)
             s.map(style, foreground=[('disabled', c['faint'])] + ([('active', c['text'])] if fg == 'muted' else []),
                   background=[('active', c[bg])])
+        s.configure('Compact.TButton', padding=(px(6), px(5)))
         for style in ('Accent.TButton', 'HeadAccent.TButton', 'SegActive.TButton', 'PreviewSegActive.TButton'):
             s.configure(style, font=f['bold'])
         for style in ('Seg.TButton', 'SegActive.TButton', 'PreviewSeg.TButton', 'PreviewSegActive.TButton', 'PreviewTool.TButton', 'Ghost.TButton'):
@@ -381,15 +434,16 @@ class Theme:
         s.configure('SidebarSmall.TButton', background=c['sidebar'], foreground=c['sidebar_text'], padding=(px(10), px(6)), font=f['small'])
         s.map('SidebarSmall.TButton', background=[('active', c['sidebar'])], foreground=[('active', c['sidebar_title'])])
         # Fields
-        for name in ('TEntry', 'TCombobox', 'TSpinbox'):
+        for name in ('TEntry', 'Invalid.TEntry', 'TCombobox', 'TSpinbox', 'Invalid.TSpinbox'):
             s.configure(name, background=c['surface'], fieldbackground=c['field'], foreground=c['text'], insertcolor=c['text'],
                         padding=(px(10), px(6)), insertwidth=max(1, d(1)))
             s.map(name, foreground=[('disabled', c['faint']), ('readonly', c['text'])], background=[('readonly', c['surface'])],
                   fieldbackground=[('readonly', c['field'])],
                   selectbackground=[('readonly', c['field']), ('!disabled', c['accent_soft'])],
                   selectforeground=[('!disabled', c['text'])])
-        s.configure('TSpinbox', arrowcolor=c['muted'], arrowsize=px(9), bordercolor=c['field'], lightcolor=c['field'], darkcolor=c['field'])
-        s.map('TSpinbox', background=[('active', c['field']), ('!disabled', c['field'])])
+        for spin_name in ('TSpinbox', 'Invalid.TSpinbox'):
+            s.configure(spin_name, arrowcolor=c['muted'], arrowsize=px(9), bordercolor=c['field'], lightcolor=c['field'], darkcolor=c['field'])
+            s.map(spin_name, background=[('active', c['field']), ('!disabled', c['field'])])
         s.configure('Sidebar.TCombobox', background=c['sidebar'], foreground=c['sidebar_text'], fieldbackground=c['sidebar_hover'],
                     padding=(px(9), px(4)))
         s.map('Sidebar.TCombobox', foreground=[('readonly', c['sidebar_text'])], fieldbackground=[('readonly', c['sidebar_hover'])],
@@ -410,7 +464,7 @@ class Theme:
                     rowheight=px(30), borderwidth=0, relief='flat', font=f['body'], padding=d(2))
         s.map('Treeview', background=[('selected', c['accent_soft'])], foreground=[('selected', c['text'])])
         s.configure('Treeview.Heading', background=c['surface'], foreground=c['faint'], relief='flat', font=f['caps'],
-                    padding=(px(8), px(7)), bordercolor=c['surface'], lightcolor=c['surface'], darkcolor=c['surface'])
+                    padding=(px(5), px(7)), bordercolor=c['surface'], lightcolor=c['surface'], darkcolor=c['surface'])
         s.map('Treeview.Heading', background=[('active', c['subtle'])])
         # Scrollbars, separators, progress
         for prefix, trough in (('', 'surface'), ('Page.', 'canvas')):
@@ -422,18 +476,45 @@ class Theme:
         s.configure('Horizontal.TProgressbar', troughcolor=c['border'], background=c['accent'], bordercolor=c['border'],
                     lightcolor=c['accent'], darkcolor=c['accent'], thickness=px(4))
         self.root.configure(background=c['canvas'])
-        self.paint_icons()
+        self.sync_window_chrome(self.root)
         for callback in list(self.listeners):
             try:
                 callback()
             except tk.TclError:
                 pass
 
+    def sync_window_chrome(self, window):
+        """Match native Windows 10/11 or macOS Aqua title-bar colour to the active light/dark theme."""
+        if window is None or not window.winfo_exists():
+            return
+        if sys.platform == 'darwin':
+            try:
+                appearance = 'darkaqua' if self.mode == 'dark' else 'aqua'
+                window.tk.call('::tk::unsupported::MacWindowStyle', 'appearance', str(window), appearance)
+            except tk.TclError:
+                pass
+            return
+        if sys.platform != 'win32':
+            return
+        try:
+            import ctypes
+            user32 = ctypes.windll.user32
+            dwmapi = ctypes.windll.dwmapi
+            hwnd = user32.GetParent(window.winfo_id()) or window.winfo_id()
+            dark = ctypes.c_int(1 if self.mode == 'dark' else 0)
+            if dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(dark), ctypes.sizeof(dark)) != 0:
+                dwmapi.DwmSetWindowAttribute(hwnd, 19, ctypes.byref(dark), ctypes.sizeof(dark))
+            user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020)
+        except Exception:
+            pass
+
     # ---------- small line icons ----------
     def paint_icons(self):
         size = self.d(16)
-        for name in ('home', 'pan', 'zoom', 'minus', 'plus', 'fit', 'gear'):
+        for name in ('home', 'pan', 'zoom', 'minus', 'plus', 'fit', 'gear', 'upload', 'up', 'down', 'trash'):
             self.image(f'icon.{name}', self.draw_icon(name, size, self.c['muted']))
+        self.image('icon.upload.muted', self.draw_icon('upload', self.d(22), self.c['muted']))
+        self.image('icon.upload.accent', self.draw_icon('upload', self.d(22), self.c['accent']))
         for name in ('collapse', 'expand'):
             self.image(f'icon.side.{name}', self.draw_icon(name, self.d(18), self.c['sidebar_text']))
 
@@ -464,7 +545,6 @@ class Theme:
             if name == 'plus':
                 g.line([(s * .5, s * .22), (s * .5, s * .78)], fill=col, width=w)
         elif name == 'gear':
-            import math
             points = []
             for i in range(16):  # 8 teeth
                 angle = math.pi * 2 * (i + .5) / 16
@@ -482,6 +562,19 @@ class Theme:
         elif name == 'fit':
             for (ax, ay), (dx, dy) in (((.15, .15), (1, 1)), ((.85, .15), (-1, 1)), ((.15, .85), (1, -1)), ((.85, .85), (-1, -1))):
                 g.line([(s * ax, s * (ay + dy * .25)), (s * ax, s * ay), (s * (ax + dx * .25), s * ay)], fill=col, width=w, joint='curve')
+        elif name == 'upload':
+            g.line([(s * .18, s * .62), (s * .18, s * .82), (s * .82, s * .82), (s * .82, s * .62)], fill=col, width=w, joint='curve')
+            g.line([(s * .5, s * .64), (s * .5, s * .18)], fill=col, width=w)
+            g.line([(s * .31, s * .37), (s * .5, s * .18), (s * .69, s * .37)], fill=col, width=w, joint='curve')
+        elif name in ('up', 'down'):
+            tip_y = .20 if name == 'up' else .80
+            arm_y = .40 if name == 'up' else .60
+            g.line([(s * .5, s * .20), (s * .5, s * .80)], fill=col, width=w)
+            g.line([(s * .28, s * arm_y), (s * .5, s * tip_y), (s * .72, s * arm_y)], fill=col, width=w, joint='curve')
+        elif name == 'trash':
+            g.line([(s * .20, s * .27), (s * .80, s * .27)], fill=col, width=w)
+            g.line([(s * .38, s * .27), (s * .38, s * .16), (s * .62, s * .16), (s * .62, s * .27)], fill=col, width=w, joint='curve')
+            g.line([(s * .28, s * .27), (s * .32, s * .84), (s * .68, s * .84), (s * .72, s * .27)], fill=col, width=w, joint='curve')
         return im.resize((size, size), Image.Resampling.LANCZOS)
 
     def paper_shadow(self, w, h):
@@ -505,20 +598,35 @@ class Theme:
             return 21.0
         return (max(a, b) + 0.05) / (min(a, b) + 0.05)
 
-    def color_chip(self, color, faded=False):
-        """Curve-color chip for lists, with a contrasting ring so any color stands out on the list background."""
+    def color_chip(self, color, faded=False, kind='sample'):
+        """Curve-color chip for lists (or a 3-stick badge when kind='card')."""
         try:
             rgb = tuple(v // 257 for v in self.root.winfo_rgb(color))
         except tk.TclError:
             rgb = (128, 128, 128)
-        name = f'chip.{rgb}.{faded}.{self.mode}'
+        name = f'chip.{kind}.{rgb}.{faded}.{self.mode}'
         if name not in self.images:
             w, h, ring = self.d(24), self.d(14), max(1, round(1.5 * self.dpi))
-            halo = (255, 255, 255, 235) if self.mode == 'dark' else rgba(self.c['strong_border'])
             alpha = 90 if faded else 255
-            chip = rounded((w, h), self.d(4), (*halo[:3], round(halo[3] * alpha / 255)))
-            inner = rounded((w - 2 * ring, h - 2 * ring), max(1, self.d(4) - ring), (*rgb, alpha))
-            chip.alpha_composite(inner, (ring, ring))
+            if kind == 'card':
+                bg = rgba(self.c['subtle'], alpha)
+                bd = rgba(self.c['strong_border'], alpha)
+                chip = rounded((w, h), self.d(4), bg, bd, 1)
+                stick_im = Image.new('RGBA', (w * SS, h * SS), (0, 0, 0, 0))
+                g = ImageDraw.Draw(stick_im)
+                ink = (*rgba(self.c['text'])[:3], alpha)
+                sw = max(SS, round(w * SS * 0.08))
+                by = round(h * SS * 0.80)
+                for rx, top in ((0.28, 0.44), (0.50, 0.18), (0.72, 0.34)):
+                    x = round(w * SS * rx)
+                    g.line([(x, by), (x, round(h * SS * top))], fill=ink, width=sw)
+                g.line([(round(w * SS * 0.18), by), (round(w * SS * 0.82), by)], fill=ink, width=max(2, sw // 2))
+                chip.alpha_composite(stick_im.resize((w, h), Image.Resampling.LANCZOS))
+            else:
+                halo = (255, 255, 255, 235) if self.mode == 'dark' else rgba(self.c['strong_border'])
+                chip = rounded((w, h), self.d(4), (*halo[:3], round(halo[3] * alpha / 255)))
+                inner = rounded((w - 2 * ring, h - 2 * ring), max(1, self.d(4) - ring), (*rgb, alpha))
+                chip.alpha_composite(inner, (ring, ring))
             pad = Image.new('RGBA', (w + self.d(6), h), (0, 0, 0, 0))
             pad.alpha_composite(chip, (self.d(6), 0))
             self.images[name] = ImageTk.PhotoImage(pad, master=self.root)

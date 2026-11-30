@@ -1,7 +1,7 @@
 """TEM images: recalibrate and redraw scale bars, add an inset, plot particle-size distributions."""
-import copy
 import csv
 import json
+import sys
 import tempfile
 import tkinter as tk
 from collections import Counter
@@ -14,13 +14,79 @@ from PIL import Image, ImageTk
 
 from . import tem_scalebar_distribution as core
 from .export_dialog import ExportDialog
-from ..widgets import ToolLayout, Segmented, PreviewSwitch, Form, section, hint, button_row
+from ..widgets import (ToolLayout, Segmented, PreviewSwitch, Form, EmptyState, section, hint, button_row,
+                       mark_valid, enable_tree_reorder)
 from ..i18n import T
 
 YES_NO = [('Yes', '是'), ('No', '否')]
 CORNERS = [('bottom-right', '右下'), ('bottom-left', '左下'), ('top-right', '右上'), ('top-left', '左上')]
 WHITE_BLACK = [('white', '白色'), ('black', '黑色')]
 DIST_KEYS = ('column', 'bins', 'bin_width', 'y_mode', 'dpi')
+
+
+class _TreeListboxAdapter:
+    """Listbox-compatible facade over TEMView's Treeview so external state sync and tests work unchanged."""
+
+    def __init__(self, view):
+        self._view = view
+
+    @property
+    def _tree(self):
+        return self._view.file_tree
+
+    def delete(self, first, last=None):
+        children = self._tree.get_children()
+        if not children:
+            return
+        if first == 0 and last in ('end', tk.END):
+            self._tree.delete(*children)
+            return
+        idx = len(children) - 1 if first in ('end', tk.END) else int(first)
+        if last is None:
+            if 0 <= idx < len(children):
+                self._tree.delete(children[idx])
+        else:
+            end_idx = len(children) - 1 if last in ('end', tk.END) else int(last)
+            for item in children[idx:end_idx + 1]:
+                self._tree.delete(item)
+
+    def insert(self, index, text):
+        pos = 'end' if index in ('end', tk.END) else int(index)
+        iid = f'f{len(self._tree.get_children())}_{id(text)}'
+        # Match path in view.files if already appended
+        children = self._tree.get_children()
+        file_idx = len(children) if pos == 'end' else pos
+        status = self._view._status_for_index(file_idx)
+        self._tree.insert('', pos, iid=iid, values=(text, status))
+
+    def get(self, first, last=None):
+        names = tuple(self._tree.item(iid, 'values')[0] for iid in self._tree.get_children())
+        if last in ('end', tk.END):
+            start = 0 if first == 0 else int(first)
+            return names[start:]
+        idx = len(names) - 1 if first in ('end', tk.END) else int(first)
+        return names[idx] if last is None else names[idx:int(last) + 1]
+
+    def curselection(self):
+        children = self._tree.get_children()
+        sel = self._tree.selection()
+        return tuple(children.index(s) for s in sel if s in children)
+
+    def selection_clear(self, first=0, last=None):
+        self._tree.selection_remove(self._tree.selection())
+
+    def selection_set(self, first, last=None):
+        children = self._tree.get_children()
+        if not children:
+            return
+        start = len(children) - 1 if first in ('end', tk.END) else int(first)
+        if last is None:
+            if 0 <= start < len(children):
+                self._tree.selection_set(children[start])
+                self._tree.see(children[start])
+        else:
+            end_idx = len(children) - 1 if last in ('end', tk.END) else int(last)
+            self._tree.selection_set(children[start:end_idx + 1])
 
 
 class TEMView(ttk.Frame):
@@ -31,6 +97,7 @@ class TEMView(ttk.Frame):
         self.app, self.theme = app, app.theme
         self.temp = tempfile.TemporaryDirectory(prefix='labstudio_tem_')
         self.files, self.settings, self.vars = [], {}, {}
+        self.field_widgets = {}
         self.current = None
         self.loading = False
         self.pending = None
@@ -48,6 +115,8 @@ class TEMView(ttk.Frame):
         self.image_item = None
         self.viewport_context = None
         self.display_source = None
+        self._batch_token = None
+        self._progress_hide_job = None
         self.vars['match_original'] = tk.StringVar(self, value='true')
         layout = ToolLayout(self, self.theme, T('TEM 标尺与粒径分布'), T('重新校准并绘制清晰标尺，添加局部放大图，绘制粒径直方图与高斯拟合'))
         layout.action(T('批量导出…'), self.export_all)
@@ -70,32 +139,57 @@ class TEMView(ttk.Frame):
         var.trace_add('write', lambda *_: self.changed(key))
         return var
 
+    def _status_for_index(self, idx):
+        if 0 <= idx < len(self.files):
+            st = self.settings.get(str(self.files[idx]), {})
+            if str(st.get('nm_per_pixel', '')).strip():
+                return T('已校准')
+        return T('待校准')
+
+    def _sync_tree_statuses(self):
+        children = self.file_tree.get_children()
+        for idx, iid in enumerate(children):
+            if idx < len(self.files):
+                self.file_tree.item(iid, values=(self.files[idx].name, self._status_for_index(idx)))
+
     def build_data(self, page):
         body = section(page, T('图片'), first=True)
         button_row(body, [(T('添加 TIFF…'), self.add_files), (T('移除'), self.remove_file), (T('示例'), self.sample)])
-        holder = ttk.Frame(body, style='ListField.TFrame', padding=self.theme.d(6))
-        holder.pack(fill='x', pady=(self.theme.d(2), 0))
-        self.listbox = tk.Listbox(holder, height=6, exportselection=False)
-        self.listbox.pack(fill='x')
-        self.listbox.bind('<<ListboxSelect>>', self.select_file)
+        frame = ttk.Frame(body)
+        frame.pack(fill='x', pady=(self.theme.d(2), 0))
+        px = self.theme.px
+        self.file_tree = ttk.Treeview(frame, columns=('name', 'status'), show='headings', height=6, selectmode='browse')
+        self.file_tree.heading('name', text=T('名称'), anchor='w')
+        self.file_tree.column('name', width=px(210), minwidth=px(100), stretch=True, anchor='w')
+        self.file_tree.heading('status', text=T('状态'), anchor='center')
+        self.file_tree.column('status', width=px(74), minwidth=px(56), stretch=False, anchor='center')
+        scroll = ttk.Scrollbar(frame, orient='vertical', command=self.file_tree.yview)
+        self.file_tree.configure(yscrollcommand=scroll.set)
+        self.file_tree.pack(side='left', fill='x', expand=True)
+        scroll.pack(side='right', fill='y')
+        self.file_tree.bind('<ButtonRelease-1>', self.select_file)
+        self.file_tree.bind('<KeyRelease-Up>', self.select_file)
+        self.file_tree.bind('<KeyRelease-Down>', self.select_file)
+        enable_tree_reorder(self.file_tree, self._on_files_reordered, skip_columns=(), on_delete=self.remove_file)
+        self.listbox = _TreeListboxAdapter(self)
         hint(body, T('每张图片单独保存校准与标尺设置；原始文件不会被修改。'))
         body = section(page, T('原标尺校准'))
         form = Form(body, self.theme)
         form.choice(T('校准方式'), self.v('cal_mode', 'Auto measure bar'),
                     [('Auto measure bar', T('自动识别原标尺')), ('Manual bar width', T('手动输入标尺像素')), ('nm per pixel', T('直接输入 nm/像素'))])
-        form.entry(T('原标尺数值'), self.v('original_bar_nm'))
+        self.field_widgets['original_bar_nm'] = form.entry(T('原标尺数值'), self.v('original_bar_nm'))
         form.combo(T('原标尺单位'), self.v('original_unit', 'nm'), ['nm', 'µm'])
-        form.entry(T('原标尺宽度 (px)'), self.v('original_bar_px'))
-        form.entry(T('nm / 像素'), self.v('nm_per_pixel'))
+        self.field_widgets['original_bar_px'] = form.entry(T('原标尺宽度 (px)'), self.v('original_bar_px'))
+        self.field_widgets['nm_per_pixel'] = form.entry(T('nm / 像素'), self.v('nm_per_pixel'))
         button_row(body, [(T('重新识别原标尺'), self.redetect_scale), (T('两点测量原标尺'), lambda: self.tool('measure'))], pady=(8, 0))
         hint(body, T('自动模式读取原图中的 nm/µm 文字并测量标尺长度；TIFF 内的物理元数据优先。请核对识别出的数值。'))
         body = section(page, T('擦除原标注'))
         form = Form(body, self.theme)
-        form.entry(T('擦除框'), self.v('erase_box'))
+        self.field_widgets['erase_box'] = form.entry(T('擦除框'), self.v('erase_box'))
         form.choice(T('填充背景'), self.v('background', 'Auto'), [('Auto', T('自动')), ('Black', T('黑色')), ('White', T('白色'))])
         form.choice(T('去除底部黑条'), self.v('remove_footer', 'Yes'), YES_NO)
         form.choice(T('原标注位置'), self.v('original_corner', 'bottom-right'), CORNERS)
-        ttk.Button(body, text=T('在图上框选擦除区域'), command=lambda: self.tool('erase')).pack(fill='x', pady=(8, 0))
+        ttk.Button(body, text=T('在图上框选擦除区域'), width=0, command=lambda: self.tool('erase')).pack(fill='x', pady=(8, 0))
         hint(body, T('擦除框格式 x0,y0,x1,y1（原图像素）。留空时：先尝试识别独立的底部信息栏，否则擦除角落 420 × 130 px 区域。其他排版请手动框选。'))
         body = section(page, T('项目'))
         button_row(body, [(T('保存项目…'), self.save_project), (T('打开项目…'), self.open_project)])
@@ -104,77 +198,113 @@ class TEMView(ttk.Frame):
     def build_bar(self, page):
         body = section(page, T('新标尺'), first=True)
         form = Form(body, self.theme)
-        form.entry(T('长度 (nm)'), self.v('bar_nm', ''))
-        form.entry(T('自动目标宽度 (px)'), self.v('target_width', '500'))
+        self.field_widgets['bar_nm'] = form.entry(T('长度 (nm)'), self.v('bar_nm', ''))
+        self.field_widgets['target_width'] = form.entry(T('自动目标宽度 (px)'), self.v('target_width', '500'))
         form.choice(T('颜色'), self.v('color', 'white'), WHITE_BLACK)
-        form.entry(T('线粗 (px)'), self.v('thickness', '36'))
-        form.entry(T('字号 (px)'), self.v('font_size', '128'))
+        self.field_widgets['thickness'] = form.entry(T('线粗 (px)'), self.v('thickness', '36'))
+        self.field_widgets['font_size'] = form.entry(T('字号 (px)'), self.v('font_size', '128'))
         form.choice(T('文字位置'), self.v('label_position', 'above'), [('above', T('线上方')), ('below', T('线下方'))])
-        form.entry(T('文字与线间距 (px)'), self.v('gap', '12'))
+        self.field_widgets['gap'] = form.entry(T('文字与线间距 (px)'), self.v('gap', '12'))
         hint(body, T('长度留空 = 与原标尺相同。修改长度时文字会同步更新，保证标定正确。尺寸均以原图像素为单位。'))
         body = section(page, T('位置'))
         form = Form(body, self.theme)
         form.choice(T('角落预设'), self.v('corner', 'bottom-right'), CORNERS)
-        form.entry(T('边距 (px)'), self.v('margin', '110'))
-        form.entry(T('自定义 X (px)'), self.v('bar_x'))
-        form.entry(T('自定义 Y (px)'), self.v('bar_y'))
-        ttk.Button(body, text=T('恢复角落预设位置'), command=self.reset_position).pack(fill='x', pady=(8, 0))
+        self.field_widgets['margin'] = form.entry(T('边距 (px)'), self.v('margin', '110'))
+        self.field_widgets['bar_x'] = form.entry(T('自定义 X (px)'), self.v('bar_x'))
+        self.field_widgets['bar_y'] = form.entry(T('自定义 Y (px)'), self.v('bar_y'))
+        ttk.Button(body, text=T('恢复角落预设位置'), width=0, command=self.reset_position).pack(fill='x', pady=(8, 0))
         hint(body, T('也可以直接在右侧预览中拖动标尺。'))
 
     def build_size(self, page):
         body = section(page, T('直径数据'), first=True)
-        ttk.Button(body, text=T('打开直径 CSV…'), command=self.open_csv).pack(fill='x')
+        ttk.Button(body, text=T('打开直径 CSV…'), width=0, command=self.open_csv).pack(fill='x')
         self.csv_label = ttk.Label(body, text=T('尚未选择 CSV'), style='Muted.TLabel')
         self.csv_label.pack(anchor='w', pady=(6, 4))
         form = Form(body, self.theme)
         self.column_widget = form.combo(T('直径列 (nm)'), self.v('column', 'diameter_nm'), ['diameter_nm'])
-        form.entry(T('分箱数'), self.v('bins', '12'))
-        form.entry(T('分箱宽度 (nm)'), self.v('bin_width'))
+        self.field_widgets['bins'] = form.entry(T('分箱数'), self.v('bins', '12'))
+        self.field_widgets['bin_width'] = form.entry(T('分箱宽度 (nm)'), self.v('bin_width'))
         form.choice(T('Y 轴'), self.v('y_mode', 'count'), [('count', T('计数')), ('frequency', T('频率')), ('density', T('概率密度'))])
-        form.entry(T('导出 DPI (≥300)'), self.v('dpi', '300'))
+        self.field_widgets['dpi'] = form.entry(T('导出 DPI (≥300)'), self.v('dpi', '300'))
         self.pdf = tk.BooleanVar(self, value=True)
         form.check(T('导出时同时生成 PDF'), self.pdf)
-        ttk.Button(body, text=T('预览粒径分布'), command=self.refresh_distribution).pack(fill='x', pady=(8, 0))
+        ttk.Button(body, text=T('预览粒径分布'), width=0, command=self.refresh_distribution).pack(fill='x', pady=(8, 0))
         hint(body, T('高斯最大似然拟合；标准差 ddof=0。本工具不做颗粒分割，需要提供已测量的直径数据。'))
         body = section(page, T('叠加到 TEM 图上'))
         form = Form(body, self.theme)
         form.choice(T('叠加直方图'), self.v('overlay_enabled', 'No'), YES_NO)
-        form.entry(T('图宽 (图像 px)'), self.v('overlay_width', '800'))
-        form.pair(T('位置 X, Y'), self.v('overlay_x', ''), self.v('overlay_y', ''), ',')
-        form.choice(T('背景'), self.v('overlay_background', 'plot only'),
-                    [('plot only', T('仅绘图区白底')), ('white', T('整体白底')), ('transparent', T('透明'))])
-        form.color(T('柱颜色'), self.v('overlay_bar_color', '#ff5555'), T('直方图颜色'))
-        form.entry(T('柱不透明度 (0–1)'), self.v('overlay_bar_alpha', '.65'))
-        form.color(T('曲线颜色'), self.v('overlay_curve_color', '#203bff'), T('高斯曲线颜色'))
-        form.entry(T('曲线不透明度'), self.v('overlay_curve_alpha', '1'))
-        form.entry(T('背景不透明度'), self.v('overlay_background_alpha', '1'))
-        form.entry(T('轴标题字号 (pt)'), self.v('overlay_label_size', '10'))
-        form.entry(T('刻度字号 (pt)'), self.v('overlay_tick_size', '10'))
-        form.entry(T('统计文字字号 (pt)'), self.v('overlay_stats_size', '10'))
-        hint(body, T('使用上方选择的 CSV。在预览中拖动图表移动、拖动右下角蓝色手柄缩放。'
-                   '导出 SVG / PDF 时图表保持矢量，TEM 图像仍为位图。位置留空 = 自动。'))
+        self.overlay_collapsed_hint = hint(body, T('开启后展开详细样式与位置设置。'))
+        self.overlay_details = ttk.Frame(body)
+        dform = Form(self.overlay_details, self.theme)
+        self.field_widgets['overlay_width'] = dform.entry(T('图宽 (图像 px)'), self.v('overlay_width', '800'))
+        op = dform.pair(T('位置 X, Y'), self.v('overlay_x', ''), self.v('overlay_y', ''), ',')
+        self.field_widgets['overlay_x'], self.field_widgets['overlay_y'] = op.entries
+        dform.choice(T('背景'), self.v('overlay_background', 'plot only'),
+                     [('plot only', T('仅绘图区白底')), ('white', T('整体白底')), ('transparent', T('透明'))])
+        dform.color(T('柱颜色'), self.v('overlay_bar_color', '#ff5555'), T('直方图颜色'))
+        self.field_widgets['overlay_bar_alpha'] = dform.entry(T('柱不透明度 (0–1)'), self.v('overlay_bar_alpha', '.65'))
+        dform.color(T('曲线颜色'), self.v('overlay_curve_color', '#203bff'), T('高斯曲线颜色'))
+        self.field_widgets['overlay_curve_alpha'] = dform.entry(T('曲线不透明度'), self.v('overlay_curve_alpha', '1'))
+        self.field_widgets['overlay_background_alpha'] = dform.entry(T('背景不透明度'), self.v('overlay_background_alpha', '1'))
+        self.field_widgets['overlay_label_size'] = dform.entry(T('轴标题字号 (pt)'), self.v('overlay_label_size', '10'))
+        self.field_widgets['overlay_tick_size'] = dform.entry(T('刻度字号 (pt)'), self.v('overlay_tick_size', '10'))
+        self.field_widgets['overlay_stats_size'] = dform.entry(T('统计文字字号 (pt)'), self.v('overlay_stats_size', '10'))
+        hint(self.overlay_details, T('使用上方选择的 CSV。在预览中拖动图表移动、拖动右下角蓝色手柄缩放。'
+                                     '导出 SVG / PDF 时图表保持矢量，TEM 图像仍为位图。位置留空 = 自动。'))
+        self.vars['overlay_enabled'].trace_add('write', lambda *_: self._sync_overlay_section())
+        self._sync_overlay_section()
+
+    def _sync_overlay_section(self):
+        if self.vars['overlay_enabled'].get() == 'Yes':
+            self.overlay_collapsed_hint.pack_forget()
+            if not self.overlay_details.winfo_ismapped():
+                self.overlay_details.pack(fill='x', pady=(self.theme.d(4), 0))
+        else:
+            self.overlay_details.pack_forget()
+            if not self.overlay_collapsed_hint.winfo_ismapped():
+                self.overlay_collapsed_hint.pack(fill='x', pady=(self.theme.d(8), 0))
 
     def build_inset(self, page):
         body = section(page, T('局部放大图'), first=True)
-        ttk.Button(body, text=T('在图上框选放大区域'), style='Accent.TButton', command=lambda: self.tool('inset')).pack(fill='x', pady=(0, 8))
+        ttk.Button(body, text=T('在图上框选放大区域'), width=0, style='Accent.TButton', command=lambda: self.tool('inset')).pack(fill='x', pady=(0, 8))
         form = Form(body, self.theme)
         form.choice(T('显示放大图'), self.v('inset_enabled', 'No'), YES_NO)
-        form.entry(T('源区域'), self.v('inset_roi'))
-        form.entry(T('放大图宽度 (px)'), self.v('inset_width', '500'))
-        form.pair(T('位置 X, Y'), self.v('inset_x'), self.v('inset_y'), ',')
-        hint(body, T('源区域格式 x0,y0,x1,y1。框选区域后，在预览中拖动放大图移动，拖动右下角黄色手柄缩放（保持比例）。尺寸均为原图像素。'))
-        body = section(page, T('边框与连接线'))
-        form = Form(body, self.theme)
+        self.inset_collapsed_hint = hint(body, T('开启后展开源区域、边框、连接线与标尺设置。'))
+        self.inset_primary_details = ttk.Frame(body)
+        dform = Form(self.inset_primary_details, self.theme)
+        self.field_widgets['inset_roi'] = dform.entry(T('源区域'), self.v('inset_roi'))
+        self.field_widgets['inset_width'] = dform.entry(T('放大图宽度 (px)'), self.v('inset_width', '500'))
+        ip = dform.pair(T('位置 X, Y'), self.v('inset_x'), self.v('inset_y'), ',')
+        self.field_widgets['inset_x'], self.field_widgets['inset_y'] = ip.entries
+        hint(self.inset_primary_details, T('源区域格式 x0,y0,x1,y1。框选区域后，在预览中拖动放大图移动，拖动右下角黄色手柄缩放（保持比例）。尺寸均为原图像素。'))
+        self.inset_extra_cards = ttk.Frame(page, style='Canvas.TFrame')
+        body_border = section(self.inset_extra_cards, T('边框与连接线'))
+        form = Form(body_border, self.theme)
         form.choice(T('边框 / 标尺颜色'), self.v('inset_color', 'white'), WHITE_BLACK)
-        form.entry(T('边框粗细 (px)'), self.v('inset_border', '4'))
+        self.field_widgets['inset_border'] = form.entry(T('边框粗细 (px)'), self.v('inset_border', '4'))
         form.choice(T('连接线'), self.v('inset_connector', 'Yes'), YES_NO)
-        form.entry(T('连接线粗细 (px)'), self.v('inset_connector_width', '4'))
+        self.field_widgets['inset_connector_width'] = form.entry(T('连接线粗细 (px)'), self.v('inset_connector_width', '4'))
         form.choice(T('连接线颜色'), self.v('inset_connector_color', 'white'), WHITE_BLACK)
-        body = section(page, T('放大图标尺'))
-        form = Form(body, self.theme)
+        body_bar = section(self.inset_extra_cards, T('放大图标尺'))
+        form = Form(body_bar, self.theme)
         form.choice(T('显示标尺'), self.v('inset_show_scalebar', 'Yes'), YES_NO)
-        form.entry(T('标尺长度 (nm)'), self.v('inset_bar_nm'))
-        hint(body, T('长度留空 = 自动选择；放大倍数变化时标尺会自动换算。'))
+        self.field_widgets['inset_bar_nm'] = form.entry(T('标尺长度 (nm)'), self.v('inset_bar_nm'))
+        hint(body_bar, T('长度留空 = 自动选择；放大倍数变化时标尺会自动换算。'))
+        self.vars['inset_enabled'].trace_add('write', lambda *_: self._sync_inset_section())
+        self._sync_inset_section()
+
+    def _sync_inset_section(self):
+        if self.vars['inset_enabled'].get() == 'Yes':
+            self.inset_collapsed_hint.pack_forget()
+            if not self.inset_primary_details.winfo_ismapped():
+                self.inset_primary_details.pack(fill='x', pady=(self.theme.d(4), 0))
+            if not self.inset_extra_cards.winfo_ismapped():
+                self.inset_extra_cards.pack(fill='x')
+        else:
+            self.inset_primary_details.pack_forget()
+            self.inset_extra_cards.pack_forget()
+            if not self.inset_collapsed_hint.winfo_ismapped():
+                self.inset_collapsed_hint.pack(fill='x', pady=(self.theme.d(8), 0))
 
     def build_preview(self, parent):
         px = self.theme.px
@@ -182,44 +312,94 @@ class TEMView(ttk.Frame):
         bar.pack(fill='x')
         zoom = ttk.Frame(bar, style='Preview.TFrame')
         zoom.pack(side='right')
+        self.zoom_frame = zoom
         self.switch = PreviewSwitch(bar, [('tem', T('TEM 预览')), ('original', T('原图')), ('distribution', T('粒径分布'))], self.switch_view,
                                     self.theme)
         self.switch.pack(side='left')
-        ttk.Button(zoom, image=self.theme.icon('minus'), style='PreviewTool.TButton', command=lambda: self.zoom_preview(0.8)).pack(side='left')
+        ttk.Button(zoom, width=0, image=self.theme.icon('minus'), style='PreviewTool.TButton', command=lambda: self.zoom_preview(0.8)).pack(side='left')
         self.zoom_hint = tk.StringVar(self, value=T('适应'))
         ttk.Label(zoom, textvariable=self.zoom_hint, width=9, anchor='center', style='Preview.TLabel').pack(side='left')
-        ttk.Button(zoom, image=self.theme.icon('plus'), style='PreviewTool.TButton', command=lambda: self.zoom_preview(1.25)).pack(side='left')
-        ttk.Button(zoom, text=' ' + T('适应窗口'), image=self.theme.icon('fit'), compound='left', style='PreviewTool.TButton',
+        ttk.Button(zoom, width=0, image=self.theme.icon('plus'), style='PreviewTool.TButton', command=lambda: self.zoom_preview(1.25)).pack(side='left')
+        ttk.Button(zoom, width=0, text=' ' + T('适应窗口'), image=self.theme.icon('fit'), compound='left', style='PreviewTool.TButton',
                    command=self.fit_preview).pack(side='left', padx=(self.theme.d(6), 0))
         self.file_hint = tk.StringVar(self, value='')
         ttk.Label(parent, textvariable=self.file_hint, style='Preview.TLabel', padding=self.theme.pad(16, 0, 16, 6)).pack(fill='x')
         bottom = ttk.Frame(parent, style='Preview.TFrame', padding=self.theme.pad(16, 6, 16, 10))
         bottom.pack(side='bottom', fill='x')
+        self.bottom_bar = bottom
         self.info = tk.StringVar(self, value='')
         info = ttk.Label(bottom, textvariable=self.info, style='Preview.TLabel', wraplength=600, justify='left')
         info.pack(fill='x')
         info.bind('<Configure>', lambda e: info.configure(wraplength=max(200, e.width)))
+        # Floating progress indicator inside bottom bar so showing/hiding it never resizes or jumps the canvas.
         self.progress_row = ttk.Frame(bottom, style='Preview.TFrame')
         self.overlay_progress = tk.DoubleVar(self, value=0)
         self.overlay_progress_text = tk.StringVar(self, value='')
-        ttk.Label(self.progress_row, textvariable=self.overlay_progress_text, style='Preview.TLabel').pack(side='left', padx=(0, 10))
-        ttk.Progressbar(self.progress_row, variable=self.overlay_progress, maximum=100).pack(side='left', fill='x', expand=True)
-        self.canvas = tk.Canvas(parent, highlightthickness=0, borderwidth=0, cursor='hand2')
+        ttk.Label(self.progress_row, textvariable=self.overlay_progress_text, style='Preview.TLabel').pack(side='left', padx=(0, 8))
+        ttk.Progressbar(self.progress_row, variable=self.overlay_progress, maximum=100, length=self.theme.px(130)).pack(side='left')
+        self.cancel_batch_btn = ttk.Button(self.progress_row, text=T('取消'), width=0, style='Compact.TButton',
+                                           command=self.cancel_batch)
+        self.canvas = tk.Canvas(parent, highlightthickness=0, borderwidth=0, cursor='arrow')
         self.canvas.pack(fill='both', expand=True, padx=px(14), pady=(0, px(4)))
         self.canvas.wheel_handler = self.wheel_zoom
         self.canvas.bind('<Configure>', self.schedule_preview)
         for button in ('2', '3'):
             self.canvas.bind(f'<ButtonPress-{button}>', self.pan_start)
             self.canvas.bind(f'<B{button}-Motion>', self.pan_motion)
+            self.canvas.bind(f'<ButtonRelease-{button}>', lambda e: self.hover_motion(e))
         self.canvas.bind('<ButtonPress-1>', self.press)
         self.canvas.bind('<B1-Motion>', self.motion)
         self.canvas.bind('<ButtonRelease-1>', self.release)
+        self.canvas.bind('<Motion>', self.hover_motion)
+        self.canvas.bind('<Leave>', lambda e: self.canvas.delete('hover_guide'))
+        self.empty = EmptyState(
+            self.canvas, self.theme, T('添加 TIFF 图片开始\n或点击「示例」体验全部功能'),
+            actions=[(T('添加 TIFF…'), self.add_files, True), (T('示例'), self.sample, False)],
+            icon=getattr(self.app, '_icon_sources', {}).get('tem'))
         self.mode = tk.StringVar(self, value='move')
         self.switch.set('tem')
 
+    def _set_cursor(self, name):
+        try:
+            self.canvas.configure(cursor=name)
+        except tk.TclError:
+            self.canvas.configure(cursor='crosshair' if 'size' in name else 'hand2')
+
+    def hover_motion(self, event):
+        if self.drag is not None or self.preview_image is None:
+            return
+        self.canvas.delete('hover_guide')
+        mode = self.mode.get()
+        if mode in ('measure', 'erase', 'inset'):
+            self._set_cursor('crosshair')
+            return
+        if self.view != 'tem' or not self.report:
+            self._set_cursor('arrow')
+            return
+        pt = self.point(event)
+        scale, ox, oy = self.transform
+        tol = self.theme.px(16) / max(scale, 1e-6)
+        for key, color in (('distribution_overlay', '#62c9ee'), ('inset', '#ffca3a')):
+            info = self.report.get(key)
+            if info:
+                x0, y0, x1, y1 = info['box']
+                if x0 <= pt[0] <= x1 and y0 <= pt[1] <= y1:
+                    self.canvas.create_rectangle(ox + x0 * scale, oy + y0 * scale, ox + x1 * scale, oy + y1 * scale,
+                                                 outline=color, width=1.5, dash=(4, 3), tags='hover_guide')
+                    self._set_cursor('size_nw_se' if (x1 - pt[0] < tol and y1 - pt[1] < tol) else 'fleur')
+                    return
+        x0, y0, x1, y1 = self.report['annotation_box']
+        if x0 - 15 <= pt[0] <= x1 + 15 and y0 - 15 <= pt[1] <= y1 + 15:
+            self.canvas.create_rectangle(ox + (x0 - 6) * scale, oy + (y0 - 6) * scale,
+                                         ox + (x1 + 6) * scale, oy + (y1 + 6) * scale,
+                                         outline='#62c9ee', width=1.5, dash=(4, 3), tags='hover_guide')
+            self._set_cursor('fleur')
+            return
+        self._set_cursor('arrow')
+
     def paint(self):
-        self.theme.paint_listbox(self.listbox)
-        self.canvas.configure(background=self.theme.c['image_bg'])
+        self.canvas.configure(background=self.theme.c['canvas' if self.preview_image is None else 'image_bg'])
+        self._sync_tree_statuses()
         self.render_key = None
         self.draw_preview()
 
@@ -246,6 +426,7 @@ class TEMView(ttk.Frame):
     def store(self):
         if self.current:
             self.settings[str(self.current)] = self.image_state()
+            self._sync_tree_statuses()
 
     def changed(self, key=None, *_):
         if self.loading:
@@ -259,7 +440,7 @@ class TEMView(ttk.Frame):
         self.store()
         if self.pending:
             self.after_cancel(self.pending)
-        self.pending = self.after(450, self.auto_refresh)
+        self.pending = self.after(380, self.auto_refresh)
 
     def auto_refresh(self):
         self.pending = None
@@ -273,6 +454,51 @@ class TEMView(ttk.Frame):
         names = filedialog.askopenfilenames(title=T('添加 TEM 图片'), filetypes=[(T('TIFF 图片'), '*.tif *.tiff')])
         self.load_files(names)
 
+    def handle_drop(self, paths):
+        tiffs, csvs, jsons = [], [], []
+        for p in paths:
+            p = Path(p)
+            if p.is_dir():
+                tiffs.extend(sorted(f for f in p.iterdir() if f.is_file() and f.suffix.lower() in ('.tif', '.tiff')))
+            elif p.is_file():
+                ext = p.suffix.lower()
+                if ext in ('.tif', '.tiff'):
+                    tiffs.append(p)
+                elif ext == '.csv':
+                    csvs.append(p)
+                elif ext == '.json':
+                    jsons.append(p)
+        if not (tiffs or csvs or jsons):
+            return False
+        if jsons:
+            self._open_project_path(jsons[0])
+        if tiffs:
+            self.load_files([str(p) for p in tiffs])
+        if csvs:
+            try:
+                self.set_csv(csvs[0])
+                if not tiffs and not self.current:
+                    self.refresh_distribution(quiet=True)
+                elif self.vars['overlay_enabled'].get() == 'Yes':
+                    self.refresh_tem(quiet=True)
+            except Exception as e:
+                self.fail(e)
+        return True
+
+    def _on_files_reordered(self, new_iids):
+        names_map = {iid: self.file_tree.item(iid, 'values')[0] for iid in new_iids}
+        by_name = {}
+        for p in self.files:
+            by_name.setdefault(p.name, []).append(p)
+        reordered = []
+        for iid in new_iids:
+            bucket = by_name.get(names_map[iid], [])
+            if bucket:
+                reordered.append(bucket.pop(0))
+        if len(reordered) == len(self.files):
+            self.files = reordered
+            self._sync_tree_statuses()
+
     def load_files(self, names):
         for name in names:
             path = Path(name).resolve()
@@ -285,9 +511,11 @@ class TEMView(ttk.Frame):
             self.listbox.selection_set(len(self.files) - 1)
             self.select_file()
 
-    def select_file(self, _=None):
+    def select_file(self, event=None):
         indices = self.listbox.curselection()
         if not indices:
+            return
+        if event is not None and self.current == self.files[indices[0]] and self.report is not None:
             return
         self.store()
         self.current = self.files[indices[0]]
@@ -308,7 +536,7 @@ class TEMView(ttk.Frame):
         self.listbox.delete(sel[0])
         self.current = None
         if self.files:
-            self.listbox.selection_set(0)
+            self.listbox.selection_set(min(sel[0], len(self.files) - 1))
             self.select_file()
         else:
             self.preview_image = None
@@ -319,14 +547,13 @@ class TEMView(ttk.Frame):
             self.draw_preview()
 
     def sample(self):
-        # Synthetic demonstration only; never bundle research data.
         folder = Path(self.temp.name)
         image = folder / 'synthetic_demo.tif'
         csv_file = folder / 'synthetic_diameters.csv'
         rng = np.random.default_rng(21)
         array = np.clip(rng.normal(175, 15, (1091, 1024)), 0, 255).astype(np.uint8)
         yy, xx = np.mgrid[0:1024, 0:1024]
-        for cx, cy, r in rng.uniform([60, 60, 22], [964, 964, 46], (38, 3)):  # a few dark "particles"
+        for cx, cy, r in rng.uniform([60, 60, 22], [964, 964, 46], (38, 3)):
             array[:1024][(xx - cx) ** 2 + (yy - cy) ** 2 < r * r] = np.uint8(rng.uniform(55, 95))
         array[1024:] = 0
         array[1050:1058, 500:751] = 255
@@ -341,13 +568,24 @@ class TEMView(ttk.Frame):
         self.refresh_tem(quiet=True)
         self.say(T('已载入合成示例图片与直径数据（非实验数据，仅存于临时文件夹）'), 'ok')
 
-    # ---------- core arguments (unchanged logic) ----------
-    def get_args(self, state=None, out=None):
+    # ---------- core arguments ----------
+    def _clear_validation(self):
+        for w in self.field_widgets.values():
+            mark_valid(w, True)
+
+    def get_args(self, state=None, out=None, with_ui_progress=True):
+        if state is None:
+            self._clear_validation()
         a = core.create_parser().parse_args([])
         s = state or self.image_state()
         for key in ('original_bar_nm', 'original_bar_px', 'nm_per_pixel', 'bar_nm', 'target_width'):
             value = s.get(key, '').strip()
-            setattr(a, key, core.positive(value) if value else None)
+            try:
+                setattr(a, key, core.positive(value) if value else None)
+            except Exception:
+                if state is None:
+                    mark_valid(self.field_widgets.get(key), False)
+                raise
         a.target_width = a.target_width or 500
         a.match_original_bar = s.get('match_original', 'true') == 'true' or a.bar_nm is None
         if a.match_original_bar:
@@ -364,18 +602,38 @@ class TEMView(ttk.Frame):
         if mode == 'Auto measure bar':
             a.original_bar_px = None
         for key in ('thickness', 'font_size', 'margin', 'gap'):
-            value = int(s[key])
-            if value < (1 if key in ('thickness', 'font_size') else 0):
-                raise ValueError(f'{key} is too small')
-            setattr(a, key, value)
+            try:
+                value = int(s[key])
+                if value < (1 if key in ('thickness', 'font_size') else 0):
+                    raise ValueError(f'{key} is too small')
+                setattr(a, key, value)
+            except Exception:
+                if state is None:
+                    mark_valid(self.field_widgets.get(key), False)
+                raise
         for key in ('bar_x', 'bar_y'):
-            setattr(a, key, int(s[key]) if s.get(key, '').strip() else None)
+            try:
+                setattr(a, key, int(s[key]) if s.get(key, '').strip() else None)
+            except Exception:
+                if state is None:
+                    mark_valid(self.field_widgets.get(key), False)
+                raise
         for key in ('color', 'corner', 'original_corner', 'label_position'):
             setattr(a, key, s[key])
         a.background = {'Auto': None, 'Black': 0, 'White': 255}[s['background']]
         a.keep_original_footer = s.get('remove_footer', 'Yes') == 'No'
-        a.erase_box = core.rectangle(s['erase_box']) if s['erase_box'].strip() else None
-        a.inset_roi = core.rectangle(s['inset_roi']) if s.get('inset_enabled') == 'Yes' and s.get('inset_roi', '').strip() else None
+        try:
+            a.erase_box = core.rectangle(s['erase_box']) if s['erase_box'].strip() else None
+        except Exception:
+            if state is None:
+                mark_valid(self.field_widgets.get('erase_box'), False)
+            raise
+        try:
+            a.inset_roi = core.rectangle(s['inset_roi']) if s.get('inset_enabled') == 'Yes' and s.get('inset_roi', '').strip() else None
+        except Exception:
+            if state is None:
+                mark_valid(self.field_widgets.get('inset_roi'), False)
+            raise
         a.inset_width = int(s.get('inset_width', '500'))
         a.inset_x = int(s['inset_x']) if s.get('inset_x', '').strip() else None
         a.inset_y = int(s['inset_y']) if s.get('inset_y', '').strip() else None
@@ -393,7 +651,8 @@ class TEMView(ttk.Frame):
         a.overlay_background = s.get('overlay_background', 'plot only')
         self.chart_style(a, s)
         if a.overlay_distribution:
-            a.progress = self.update_overlay_progress
+            if with_ui_progress:
+                a.progress = self.update_overlay_progress
             dist = self.dist_args(out or self.temp.name)
             for key in ('csv', 'column', 'bins', 'bin_width', 'y_mode'):
                 setattr(a, key, getattr(dist, key))
@@ -408,15 +667,27 @@ class TEMView(ttk.Frame):
         a = core.create_parser().parse_args([])
         a.csv = self.csv_path
         a.column = self.vars['column'].get()
-        a.bins = int(self.vars['bins'].get())
+        try:
+            a.bins = int(self.vars['bins'].get())
+        except ValueError:
+            mark_valid(self.field_widgets.get('bins'), False)
+            raise
         a.bin_width = core.positive(self.vars['bin_width'].get()) if self.vars['bin_width'].get().strip() else None
         a.y_mode = self.vars['y_mode'].get()
-        a.dpi = int(self.vars['dpi'].get())
+        try:
+            a.dpi = int(self.vars['dpi'].get())
+        except ValueError:
+            mark_valid(self.field_widgets.get('dpi'), False)
+            raise
         a.pdf = self.pdf.get()
         a.output_dir = Path(out)
         self.chart_style(a, self.image_state())
         if a.bins < 1 or a.dpi < 300:
+            mark_valid(self.field_widgets.get('bins'), a.bins >= 1)
+            mark_valid(self.field_widgets.get('dpi'), a.dpi >= 300)
             raise ValueError(T('分箱数需为正数，DPI 至少 300'))
+        mark_valid(self.field_widgets.get('bins'), True)
+        mark_valid(self.field_widgets.get('dpi'), True)
         return a
 
     @staticmethod
@@ -517,7 +788,7 @@ class TEMView(ttk.Frame):
     def refresh_distribution(self, quiet=False):
         try:
             args = self.dist_args(self.temp.name)
-            args.pdf = False  # Preview only needs PNG; PDF is written on export.
+            args.pdf = False
             args.distribution_formats = ['png']
             r = core.distribution(args)
             with Image.open(Path(self.temp.name) / 'size_distribution.png') as im:
@@ -531,6 +802,20 @@ class TEMView(ttk.Frame):
 
     def draw_preview(self, quick=False):
         self.switch.set(self.view)
+        cw, ch = self.canvas.winfo_width(), self.canvas.winfo_height()
+        if self.preview_image is None:
+            self.canvas.delete('all')
+            self.image_item = None
+            self.canvas.configure(background=self.theme.c['canvas'])
+            self.zoom_frame.pack_forget()
+            self.file_hint.set('')
+            self.info.set('')
+            self.empty.place(relx=.5, rely=.5, anchor='center')
+            return
+        self.empty.place_forget()
+        self.canvas.configure(background=self.theme.c['image_bg'])
+        if not self.zoom_frame.winfo_ismapped():
+            self.zoom_frame.pack(side='right')
         if self.view == 'distribution':
             self.file_hint.set(T('直径数据：') + (self.csv_path.name if self.csv_path else T('无')))
         else:
@@ -538,14 +823,6 @@ class TEMView(ttk.Frame):
             if self.view == 'tem' and self.report and self.report.get('distribution_overlay'):
                 text += T('   ·   叠加图数据：') + Path(self.report['distribution_overlay']['csv']).name
             self.file_hint.set(text)
-        cw, ch = self.canvas.winfo_width(), self.canvas.winfo_height()
-        if self.preview_image is None:
-            self.canvas.delete('all')
-            self.image_item = None
-            if cw > 2:
-                self.canvas.create_text(cw / 2, ch / 2, fill=self.theme.c['faint'], font=self.theme.fonts['h2'], justify='center',
-                                        text=T('添加 TIFF 图片开始\n或点击「示例」体验全部功能'))
-            return
         w, h = self.preview_image.size
         if cw < 2 or ch < 2:
             return
@@ -560,7 +837,6 @@ class TEMView(ttk.Frame):
         key = (id(self.preview_image), cw, ch, scale, ox, oy, self.view, self.theme.mode)
         if key == self.render_key and not quick:
             return
-        # Render only the visible viewport so zooming never allocates a giant image.
         if self.display_source is not self.preview_image:
             self.display_source = self.preview_image
             self.display_rgb = self.preview_image.convert('RGB')
@@ -592,7 +868,7 @@ class TEMView(ttk.Frame):
 
     def handle(self, x, y, color):
         s = self.theme.px(10)
-        self.canvas.create_rectangle(x - s, y - s, x, y, fill=color, outline='#202833', tags='inset_handle')
+        self.canvas.create_rectangle(x - s, y - s, x, y, fill=color, outline='#202833', width=1.5, tags='inset_handle')
 
     def schedule_preview(self, _=None):
         if self.app.defer_if_hidden(self, self.schedule_preview):
@@ -617,7 +893,6 @@ class TEMView(ttk.Frame):
         new = max(0.02, min(8.0, scale * factor))
         cw, ch = self.canvas.winfo_width(), self.canvas.winfo_height()
         ax, ay = anchor if anchor else (cw / 2, ch / 2)
-        # Keep the image point under the anchor fixed.
         nx, ny = ax - (ax - ox) * new / scale, ay - (ay - oy) * new / scale
         w, h = self.preview_image.size
         self.preview_zoom = new
@@ -625,12 +900,21 @@ class TEMView(ttk.Frame):
         self.draw_preview()
 
     def wheel_zoom(self, event):
-        delta = 1 if getattr(event, 'num', None) == 4 else -1 if getattr(event, 'num', None) == 5 else event.delta
-        self.zoom_preview(1.15 if delta > 0 else 1 / 1.15, (event.x_root - self.canvas.winfo_rootx(), event.y_root - self.canvas.winfo_rooty()))
+        if getattr(event, 'num', None) in (4, 5):
+            factor = 1.15 if event.num == 4 else 1 / 1.15
+        elif sys.platform == 'darwin':
+            step = max(-6.0, min(6.0, float(event.delta)))
+            if step == 0:
+                return 'break'
+            factor = 1.03 ** step
+        else:
+            factor = 1.15 if event.delta > 0 else 1 / 1.15
+        self.zoom_preview(factor, (event.x_root - self.canvas.winfo_rootx(), event.y_root - self.canvas.winfo_rooty()))
         return 'break'
 
     def pan_start(self, event):
         self.pan_anchor = (event.x, event.y, self.preview_pan)
+        self._set_cursor('fleur')
 
     def pan_motion(self, event):
         if self.preview_image is None or not hasattr(self, 'pan_anchor'):
@@ -647,7 +931,7 @@ class TEMView(ttk.Frame):
             self.after_cancel(self.render_pending)
         self.render_pending = self.after(120, self.flush_preview)
 
-    # ---------- canvas interaction (unchanged logic) ----------
+    # ---------- canvas interaction ----------
     def point(self, event):
         scale, ox, oy = self.transform
         w, h = self.preview_image.size
@@ -662,6 +946,7 @@ class TEMView(ttk.Frame):
         else:
             self.show_original()
         self.mode.set(mode)
+        self._set_cursor('crosshair')
         self.app.status({'inset': T('在预览中拖出一个矩形，作为局部放大的源区域。'),
                          'measure': T('在原图上从原标尺一端拖到另一端（端点中心到中心）。'),
                          'erase': T('拖出一个矩形，完整覆盖原标尺及其文字。')}[mode], 'busy', timeout=None)
@@ -669,6 +954,7 @@ class TEMView(ttk.Frame):
     def press(self, event):
         if self.preview_image is None or self.view == 'distribution':
             return
+        self.canvas.delete('hover_guide')
         point = self.point(event)
         if self.mode.get() in ('measure', 'erase', 'inset'):
             self.drag = (point, (event.x, event.y))
@@ -679,11 +965,14 @@ class TEMView(ttk.Frame):
                     x0, y0, x1, y1 = box['box']
                     if x0 <= point[0] < x1 and y0 <= point[1] < y1:
                         tolerance = self.theme.px(16) / self.transform[0]
-                        self.mode.set(resize if x1 - point[0] < tolerance and y1 - point[1] < tolerance else move)
+                        is_resize = x1 - point[0] < tolerance and y1 - point[1] < tolerance
+                        self.mode.set(resize if is_resize else move)
+                        self._set_cursor('size_nw_se' if is_resize else 'fleur')
                         self.drag = (point, (x0, y0))
                         return
             x0, y0, x1, y1 = self.report['annotation_box']
             if x0 - 15 <= point[0] <= x1 + 15 and y0 - 15 <= point[1] <= y1 + 15:
+                self._set_cursor('fleur')
                 self.drag = (point, (x0, y0))
 
     def motion(self, event):
@@ -782,6 +1071,7 @@ class TEMView(ttk.Frame):
         self.mode.set('move')
         self.store()
         self.refresh_tem(quiet=True)
+        self.hover_motion(event)
 
     def reset_position(self):
         self.vars['bar_x'].set('')
@@ -810,17 +1100,34 @@ class TEMView(ttk.Frame):
         if self.vars['column'].get() not in columns:
             self.vars['column'].set('diameter_nm' if 'diameter_nm' in columns else columns[0])
 
+    def _show_progress_overlay(self, cancellable=False):
+        if self._progress_hide_job is not None:
+            self.after_cancel(self._progress_hide_job)
+            self._progress_hide_job = None
+        if cancellable and not self.cancel_batch_btn.winfo_ismapped():
+            self.cancel_batch_btn.pack(side='left', padx=(6, 0))
+        elif not cancellable and self.cancel_batch_btn.winfo_ismapped():
+            self.cancel_batch_btn.pack_forget()
+        if not self.progress_row.winfo_ismapped():
+            self.progress_row.place(in_=self.bottom_bar, relx=1.0, rely=0.5, anchor='e')
+            self.progress_row.lift()
+
+    def _hide_progress_overlay(self):
+        self._progress_hide_job = None
+        if self.progress_row.winfo_exists():
+            self.progress_row.place_forget()
+
     def update_overlay_progress(self, value, message):
         self.overlay_progress.set(value)
         self.overlay_progress_text.set(T('叠加图 {value}%').format(value=f'{value:.0f}'))
         if value < 100:
-            if not self.progress_row.winfo_ismapped():
-                self.progress_row.pack(fill='x', pady=(6, 0))
+            self._show_progress_overlay(cancellable=False)
         else:
-            self.after(900, lambda: self.progress_row.winfo_exists() and self.progress_row.pack_forget())
+            self._show_progress_overlay(cancellable=False)
+            self._progress_hide_job = self.after(650, self._hide_progress_overlay)
         self.update_idletasks()
 
-    # ---------- export (unchanged logic, new dialog) ----------
+    # ---------- export ----------
     def choose_export(self, kind, batch=False):
         source = self.current if kind == 'tem' else self.csv_path
         directory = getattr(self, 'last_export_directory', None) or (source.parent if source else Path.home())
@@ -874,6 +1181,10 @@ class TEMView(ttk.Frame):
         except Exception as e:
             self.fail(e)
 
+    def cancel_batch(self):
+        if self._batch_token is not None:
+            self._batch_token.cancel()
+
     def export_all(self):
         self.store()
         if not self.files:
@@ -886,28 +1197,87 @@ class TEMView(ttk.Frame):
             files = [Path(path).resolve() for path in options['files']]
             counts = Counter(p.stem.casefold() for p in files)
             prefix = core.export_stem('.', options['name'], 'batch', {'.png', '.tif', '.tiff', '.pdf', '.svg'}).name if options['name'] else None
-            jobs = []  # Validate every image before writing any output.
+            jobs = []
+            targets = []
+            # Validate output filenames purely via path planning without rendering each image twice.
             for index, path in enumerate(files, 1):
-                args = self.get_args(self.settings[str(path)], options['directory'])
+                args = self.get_args(self.settings[str(path)], options['directory'], with_ui_progress=False)
                 args.tem_formats = options['formats']
                 args.tem_name = f'{prefix}_{index:03}' if prefix else f'{path.stem}_scalebar_{index:03}' if counts[path.stem.casefold()] > 1 else None
+                _, _, planned = core.planned_tem_outputs(path, args)
+                targets.extend(str(Path(p).resolve()).casefold() for p in planned)
                 jobs.append((path, args))
-            targets = []
-            for path, args in jobs:
-                _, report = core.redraw(path, copy.copy(args), render_only=True)
-                targets.extend(str(Path(p).resolve()).casefold() for p in report['output_files'])
             if len(targets) != len(set(targets)):
                 raise ValueError(T('输出文件名重复，请换一个批量前缀。'))
-            reports = [core.redraw(path, args) for path, args in jobs]
-            if options['report']:
-                report_path = options['directory'] / ((prefix + '_report.json') if prefix else 'tem_export_report.json')
-                report_path.write_text(json.dumps(reports, indent=2), encoding='utf-8')
-            self.say(T('已导出 {n} 张 TEM 图到 {folder}').format(n=len(reports), folder=options['directory']), 'ok')
-            messagebox.showinfo(T('导出完成'), T('{n} 张 TEM 图已导出到：\n{folder}').format(n=len(reports), folder=options['directory']))
         except Exception as e:
             self.fail(e)
+            return
 
-    # ---------- projects (same JSON format as TEM Graph tool) ----------
+        total = len(jobs)
+        runner = getattr(self.app, 'tasks', None)
+        if runner is None:
+            try:
+                reports = [core.redraw(path, args) for path, args in jobs]
+                self._finish_batch(reports, options, prefix)
+            except Exception as e:
+                self.fail(e)
+            return
+
+        self._show_progress_overlay(cancellable=True)
+        self.overlay_progress.set(0)
+
+        def worker(token):
+            reports = []
+            for idx, (path, args) in enumerate(jobs, 1):
+                if token.cancelled:
+                    return ('cancelled', reports, idx - 1)
+                token.progress((idx - 1) * 100 / max(1, total),
+                               T('正在批量导出 ({done}/{total})：{name}…').format(done=idx, total=total, name=path.name))
+                args.progress = lambda p, m, base=idx - 1: token.progress(
+                    (base + p / 100) * 100 / max(1, total),
+                    T('正在批量导出 ({done}/{total})：{name}…').format(done=base + 1, total=total, name=path.name))
+                reports.append(core.redraw(path, args))
+            return ('ok', reports, total)
+
+        def on_progress(pct, msg):
+            self.overlay_progress.set(pct)
+            self.overlay_progress_text.set(msg)
+            self.app.status(msg, 'busy', timeout=None)
+
+        def on_result(outcome):
+            self._batch_token = None
+            self._hide_progress_overlay()
+            status, reports, done_count = outcome
+            if status == 'cancelled':
+                self.say(T('批量导出已取消（已完成 {done}/{total}）').format(done=done_count, total=total), 'info')
+                return
+            self._finish_batch(reports, options, prefix)
+
+        def on_error(err):
+            self._batch_token = None
+            self._hide_progress_overlay()
+            self.fail(err)
+
+        self._batch_token = runner.run(worker, key='tem_batch', on_progress=on_progress, on_result=on_result, on_error=on_error)
+        # Also track cancellation immediately if user clicks Cancel
+        orig_cancel = self._batch_token.cancel
+
+        def cancel_and_notify():
+            orig_cancel()
+            self._batch_token = None
+            self._hide_progress_overlay()
+            self.say(T('批量导出已取消（已完成 {done}/{total}）').format(done=0, total=total), 'info')
+
+        self.cancel_batch_btn.configure(command=cancel_and_notify)
+
+    def _finish_batch(self, reports, options, prefix):
+        if options['report']:
+            report_path = options['directory'] / ((prefix + '_report.json') if prefix else 'tem_export_report.json')
+            report_path.write_text(json.dumps(reports, indent=2), encoding='utf-8')
+        self.say(T('已导出 {n} 张 TEM 图到 {folder}').format(n=len(reports), folder=options['directory']), 'ok')
+        messagebox.showinfo(T('导出完成'), T('{n} 张 TEM 图已导出到：\n{folder}').format(n=len(reports), folder=options['directory']))
+
+    # ---------- projects ----------
     def save_project(self):
         self.store()
         name = filedialog.asksaveasfilename(title=T('保存项目'), defaultextension='.json', filetypes=[(T('TEM 项目'), '*.json')])
@@ -922,10 +1292,12 @@ class TEMView(ttk.Frame):
 
     def open_project(self):
         name = filedialog.askopenfilename(title=T('打开项目'), filetypes=[(T('TEM 项目'), '*.json')])
-        if not name:
-            return
+        if name:
+            self._open_project_path(Path(name))
+
+    def _open_project_path(self, path):
         try:
-            obj = json.loads(Path(name).read_text(encoding='utf-8-sig'))
+            obj = json.loads(Path(path).read_text(encoding='utf-8-sig'))
             missing = [p for p in obj['images'] if not Path(p).exists()]
             if missing:
                 raise ValueError(T('找不到项目中的图片：') + missing[0])
@@ -954,7 +1326,11 @@ class TEMView(ttk.Frame):
         self.switch_view(self.view)
 
     def close(self):
-        for job in (self.pending, self.render_pending):
+        if self._batch_token is not None:
+            self._batch_token.cancel()
+            self._batch_token = None
+        for job in (self.pending, self.render_pending, self._progress_hide_job):
             if job:
                 self.after_cancel(job)
+        self.pending = self.render_pending = self._progress_hide_job = None
         self.temp.cleanup()
