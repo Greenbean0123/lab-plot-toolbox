@@ -72,7 +72,7 @@ class SettingsWindow(tk.Toplevel):
         bottom.pack(fill='x', pady=(d(6), 0))
         ttk.Button(bottom, text=T('完成'), width=0, style='HeadAccent.TButton', command=self.destroy).pack(side='right')
         self.bind('<Escape>', lambda e: self.destroy())
-        self.theme.subscribe(self.paint)
+        self._unsub_theme = self.theme.subscribe(self.paint, owner=self)
         self.paint()
         self._fit_geometry()
         self.deiconify()

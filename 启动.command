@@ -32,9 +32,19 @@ if [ ! -x ".venv/bin/python" ]; then
         exit 1
     fi
     echo "使用 Python: $PY"
+    rm -f ".venv/.deps-installed"
     "$PY" -m venv .venv
+fi
+
+if [ ! -f ".venv/.deps-installed" ]; then
+    echo "正在安装依赖..."
     ".venv/bin/python" -m pip install --upgrade pip
-    ".venv/bin/python" -m pip install -r requirements.txt
+    if ! ".venv/bin/python" -m pip install -r requirements.txt; then
+        echo "依赖安装失败，请检查网络后重试。"
+        read -r -p "按回车键关闭..." _
+        exit 1
+    fi
+    touch ".venv/.deps-installed"
 fi
 
 nohup ".venv/bin/python" main.py "$@" >/dev/null 2>&1 &

@@ -3,14 +3,106 @@
 Visual structure: views sit on a soft 'canvas' colour; settings are grouped in white rounded cards
 (section()); previews float on the canvas, figures on a bordered sheet of paper (fit_figure()).
 """
+import io
 import math
+import os
+import subprocess
 import sys
+import tempfile
 import tkinter as tk
+from pathlib import Path
 from tkinter import ttk, colorchooser
+from uuid import uuid4
 
 from PIL import Image, ImageTk
 
+from . import paths
 from .i18n import T
+
+
+def write_csv_atomic(path, text):
+    path = Path(path)
+    writer = getattr(paths, 'atomic_write_text', None)
+    if writer is not None:
+        writer(path, text, encoding='utf-8-sig')
+        return
+    temporary = path.with_name(f'.labstudio-csv-{uuid4().hex}')
+    stream = temporary.open('xb')
+    try:
+        with stream:
+            stream.write(text.encode('utf-8-sig'))
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def copy_plot_image(view, content):
+    dpi = 300
+    with io.BytesIO() as png:
+        if isinstance(content, Image.Image):
+            content.save(png, format='PNG', dpi=(dpi, dpi))
+        else:
+            width, height = content.get_size_inches() * dpi
+            if width * height > 100_000_000:
+                raise ValueError(T('导出图片超过 1 亿像素，请减小尺寸或 DPI。'))
+            content.savefig(png, format='png', dpi=dpi, facecolor='white')
+        if sys.platform == 'win32':
+            png.seek(0)
+            with Image.open(png) as image, io.BytesIO() as dib:
+                image.convert('RGB').save(dib, format='DIB', dpi=(dpi, dpi))
+                _copy_dib(view.winfo_toplevel().winfo_id(), dib.getvalue())
+        elif sys.platform == 'darwin':
+            with tempfile.TemporaryDirectory() as folder:
+                path = Path(folder) / 'plot.png'
+                path.write_bytes(png.getvalue())
+                subprocess.run(
+                    ['osascript', '-e', 'on run argv',
+                     '-e', 'set the clipboard to (read (POSIX file (item 1 of argv)) as «class PNGf»)',
+                     '-e', 'end run', str(path)],
+                    check=True, capture_output=True, timeout=10)
+        else:
+            view.clipboard_clear()
+            view.clipboard_append(png.getvalue(), type='image/png')
+    view.app.status(T('图片已复制到剪贴板'), 'ok')
+
+
+def _copy_dib(hwnd, dib):
+    import ctypes as ct
+    from ctypes import wintypes as win
+
+    user = ct.WinDLL('user32', use_last_error=True)
+    kernel = ct.WinDLL('kernel32', use_last_error=True)
+    user.OpenClipboard.argtypes, user.OpenClipboard.restype = (win.HWND,), win.BOOL
+    user.EmptyClipboard.argtypes, user.EmptyClipboard.restype = (), win.BOOL
+    user.SetClipboardData.argtypes, user.SetClipboardData.restype = (win.UINT, win.HANDLE), win.HANDLE
+    user.CloseClipboard.argtypes, user.CloseClipboard.restype = (), win.BOOL
+    kernel.GlobalAlloc.argtypes, kernel.GlobalAlloc.restype = (win.UINT, ct.c_size_t), win.HGLOBAL
+    kernel.GlobalFree.argtypes, kernel.GlobalFree.restype = (win.HGLOBAL,), win.HGLOBAL
+    kernel.GlobalLock.argtypes, kernel.GlobalLock.restype = (win.HGLOBAL,), ct.c_void_p
+    kernel.GlobalUnlock.argtypes, kernel.GlobalUnlock.restype = (win.HGLOBAL,), win.BOOL
+
+    memory = kernel.GlobalAlloc(0x0002, len(dib))  # GMEM_MOVEABLE
+    if not memory:
+        raise ct.WinError(ct.get_last_error())
+    try:
+        pointer = kernel.GlobalLock(memory)
+        if not pointer:
+            raise ct.WinError(ct.get_last_error())
+        try:
+            ct.memmove(pointer, dib, len(dib))
+        finally:
+            kernel.GlobalUnlock(memory)
+        if not user.OpenClipboard(hwnd):
+            raise ct.WinError(ct.get_last_error())
+        try:
+            if not user.EmptyClipboard() or not user.SetClipboardData(8, memory):  # CF_DIB
+                raise ct.WinError(ct.get_last_error())
+            memory = None  # the clipboard owns the handle after SetClipboardData succeeds
+        finally:
+            user.CloseClipboard()
+    finally:
+        if memory:
+            kernel.GlobalFree(memory)
 
 
 class ScrollPanel(ttk.Frame):
@@ -118,7 +210,7 @@ class Segmented(ttk.Frame):
         self.bar.bind('<Right>', lambda e: self._step(1))
         self.bar.bind('<Home>', lambda e: self.titles and self.select(0))
         self.bar.bind('<End>', lambda e: self.titles and self.select(len(self.titles) - 1))
-        theme.subscribe(lambda: self.redraw(force=True))
+        theme.subscribe(lambda: self.redraw(force=True), owner=self)
 
     def _set_focus(self, focused):
         self._focused = focused
@@ -732,11 +824,13 @@ def bind_option_vertical(widget, on_move_key):
 def enable_tree_reorder(tree, on_reorder, skip_columns=('#1',), on_delete=None, on_move_key=None):
     """Add drag-to-reorder and keyboard Delete / Alt(Option)+Up / Alt(Option)+Down to a flat Treeview."""
     state = {'drag': None, 'moved': False}
+    tree._reorder_dragged = False
 
     def start(event):
         row = tree.identify_row(event.y)
         col = tree.identify_column(event.x)
         state['drag'], state['moved'] = None, False
+        tree._reorder_dragged = False
         if not row or col in skip_columns:
             return
         state['drag'] = row
@@ -750,13 +844,20 @@ def enable_tree_reorder(tree, on_reorder, skip_columns=('#1',), on_delete=None, 
             tree.move(drag, '', tree.index(target))
             tree.configure(cursor='fleur')
             state['moved'] = True
+            tree._reorder_dragged = True
 
     def end(_=None):
         drag, moved = state['drag'], state['moved']
         state['drag'], state['moved'] = None, False
         tree.configure(cursor='')
         if drag and moved:
-            on_reorder(list(tree.get_children()))
+            tree._reorder_dragged = True
+            try:
+                on_reorder(list(tree.get_children()))
+            finally:
+                tree.after_idle(lambda: setattr(tree, '_reorder_dragged', False) if tree.winfo_exists() else None)
+        else:
+            tree._reorder_dragged = False
 
     tree.bind('<ButtonPress-1>', start, add='+')
     tree.bind('<B1-Motion>', motion, add='+')
@@ -817,6 +918,11 @@ def figure_canvas(figure, master):
 
 def fit_figure(canvas, stage, width_in, height_in, theme=None):
     """Show the whole figure at its export proportions, as large as the stage allows, on a crisp sheet."""
+    if not stage.winfo_exists():
+        return None
+    widget = canvas.get_tk_widget()
+    if not widget.winfo_exists():
+        return None
     margin = theme.d(20) if theme else 0
     aw, ah = stage.winfo_width() - 2 * margin, stage.winfo_height() - 2 * margin
     if aw < 10 or ah < 10 or width_in <= 0 or height_in <= 0:
@@ -826,7 +932,6 @@ def fit_figure(canvas, stage, width_in, height_in, theme=None):
     figure = canvas.figure
     figure.set_dpi(dpi)
     figure.set_size_inches(width_in, height_in, forward=False)
-    widget = canvas.get_tk_widget()
     if theme is not None:
         shadow = getattr(stage, '_shadow', None)
         if shadow is None or not shadow.winfo_exists():

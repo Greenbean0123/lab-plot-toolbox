@@ -7,10 +7,32 @@ repainted in place, so styles never need to be recreated.
 import math
 import sys
 import tkinter as tk
+from collections import OrderedDict
 from tkinter import ttk
 from tkinter import font as tkfont
 
 from PIL import Image, ImageDraw, ImageFilter, ImageTk
+
+_WIN32_CHROME_DLLS = None
+_COLOR_CHIP_CACHE_LIMIT = 256
+
+
+def _win32_chrome_dlls():
+    global _WIN32_CHROME_DLLS
+    if _WIN32_CHROME_DLLS is None:
+        import ctypes as ct
+        from ctypes import wintypes as win
+
+        user32 = ct.WinDLL('user32')
+        user32.GetParent.argtypes = (win.HWND,)
+        user32.GetParent.restype = win.HWND
+        user32.SetWindowPos.argtypes = (win.HWND, win.HWND, ct.c_int, ct.c_int, ct.c_int, ct.c_int, win.UINT)
+        user32.SetWindowPos.restype = win.BOOL
+        dwmapi = ct.WinDLL('dwmapi')
+        dwmapi.DwmSetWindowAttribute.argtypes = (win.HWND, win.DWORD, ct.c_void_p, win.DWORD)
+        dwmapi.DwmSetWindowAttribute.restype = ct.c_long
+        _WIN32_CHROME_DLLS = (user32, dwmapi)
+    return _WIN32_CHROME_DLLS
 
 # Warm neutral greys with near-black ink. Blue marks selection and focus only; the main action is an ink-coloured
 # button. Light sidebar in the same family as the window, with the active tool on a raised white pill.
@@ -42,7 +64,10 @@ SS = 4  # supersampling for anti-aliased shapes
 
 
 def ui_family(root, language='zh'):
-    families = set(tkfont.families(root))
+    root = root._root()
+    if not hasattr(root, '_ui_font_families'):
+        root._ui_font_families = frozenset(tkfont.families(root))
+    families = root._ui_font_families
     latin = ('Segoe UI',) if sys.platform == 'win32' else ('SF Pro Text', 'Helvetica Neue') if sys.platform == 'darwin' else ()
     for name in (latin if language == 'en' else ()) + (('Microsoft YaHei UI', 'Microsoft YaHei') if sys.platform == 'win32' else
                  ('PingFang SC', 'Hiragino Sans GB') if sys.platform == 'darwin' else
@@ -130,6 +155,7 @@ class Theme:
         self.style = ttk.Style(root)
         self.style.theme_use('clam')
         self.images = {}
+        self._chip_lru = OrderedDict()
         self._shape_cache = {}
         self._applied_shape_key = None
         self.elements_ready = False
@@ -153,8 +179,26 @@ class Theme:
         """DPI-only pixels (image elements keep their size when the UI scale changes)."""
         return max(1, round(value * self.dpi))
 
-    def subscribe(self, callback):
+    def subscribe(self, callback, owner=None):
         self.listeners.append(callback)
+
+        def unsubscribe():
+            try:
+                self.listeners.remove(callback)
+            except ValueError:
+                pass
+
+        target = owner if isinstance(owner, tk.Misc) else getattr(callback, '__self__', None)
+        if isinstance(target, tk.Misc) and target is not self.root:
+            def _on_destroy(event):
+                if event.widget is target:
+                    unsubscribe()
+
+            try:
+                target.bind('<Destroy>', _on_destroy, add='+')
+            except tk.TclError:
+                pass
+        return unsubscribe
 
     def set(self, mode=None, scale=None):
         if mode in PALETTES:
@@ -478,10 +522,25 @@ class Theme:
         self.root.configure(background=c['canvas'])
         self.sync_window_chrome(self.root)
         for callback in list(self.listeners):
+            bound = getattr(callback, '__self__', None)
+            if isinstance(bound, tk.Misc):
+                try:
+                    exists = bool(bound.winfo_exists())
+                except tk.TclError:
+                    exists = False
+                if not exists:
+                    try:
+                        self.listeners.remove(callback)
+                    except ValueError:
+                        pass
+                    continue
             try:
                 callback()
             except tk.TclError:
-                pass
+                try:
+                    self.listeners.remove(callback)
+                except ValueError:
+                    pass
 
     def sync_window_chrome(self, window):
         """Match native Windows 10/11 or macOS Aqua title-bar colour to the active light/dark theme."""
@@ -501,9 +560,9 @@ class Theme:
             return
         try:
             import ctypes
-            user32 = ctypes.windll.user32
-            dwmapi = ctypes.windll.dwmapi
-            hwnd = user32.GetParent(window.winfo_id()) or window.winfo_id()
+            user32, dwmapi = _win32_chrome_dlls()
+            wid = int(window.winfo_id())
+            hwnd = user32.GetParent(wid) or wid
             dark = ctypes.c_int(1 if self.mode == 'dark' else 0)
             if dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(dark), ctypes.sizeof(dark)) != 0:
                 dwmapi.DwmSetWindowAttribute(hwnd, 19, ctypes.byref(dark), ctypes.sizeof(dark))
@@ -608,31 +667,38 @@ class Theme:
         except tk.TclError:
             rgb = (128, 128, 128)
         name = f'chip.{kind}.{rgb}.{faded}.{self.mode}'
-        if name not in self.images:
-            w, h, ring = self.d(24), self.d(14), max(1, round(1.5 * self.dpi))
-            alpha = 90 if faded else 255
-            if kind == 'card':
-                bg = rgba(self.c['subtle'], alpha)
-                bd = rgba(self.c['strong_border'], alpha)
-                chip = rounded((w, h), self.d(4), bg, bd, 1)
-                stick_im = Image.new('RGBA', (w * SS, h * SS), (0, 0, 0, 0))
-                g = ImageDraw.Draw(stick_im)
-                ink = (*rgba(self.c['text'])[:3], alpha)
-                sw = max(SS, round(w * SS * 0.08))
-                by = round(h * SS * 0.80)
-                for rx, top in ((0.28, 0.44), (0.50, 0.18), (0.72, 0.34)):
-                    x = round(w * SS * rx)
-                    g.line([(x, by), (x, round(h * SS * top))], fill=ink, width=sw)
-                g.line([(round(w * SS * 0.18), by), (round(w * SS * 0.82), by)], fill=ink, width=max(2, sw // 2))
-                chip.alpha_composite(stick_im.resize((w, h), Image.Resampling.LANCZOS))
-            else:
-                halo = (255, 255, 255, 235) if self.mode == 'dark' else rgba(self.c['strong_border'])
-                chip = rounded((w, h), self.d(4), (*halo[:3], round(halo[3] * alpha / 255)))
-                inner = rounded((w - 2 * ring, h - 2 * ring), max(1, self.d(4) - ring), (*rgb, alpha))
-                chip.alpha_composite(inner, (ring, ring))
-            pad = Image.new('RGBA', (w + self.d(6), h), (0, 0, 0, 0))
-            pad.alpha_composite(chip, (self.d(6), 0))
-            self.images[name] = ImageTk.PhotoImage(pad, master=self.root)
+        if name in self.images:
+            if name in self._chip_lru:
+                self._chip_lru.move_to_end(name)
+            return self.images[name]
+        w, h, ring = self.d(24), self.d(14), max(1, round(1.5 * self.dpi))
+        alpha = 90 if faded else 255
+        if kind == 'card':
+            bg = rgba(self.c['subtle'], alpha)
+            bd = rgba(self.c['strong_border'], alpha)
+            chip = rounded((w, h), self.d(4), bg, bd, 1)
+            stick_im = Image.new('RGBA', (w * SS, h * SS), (0, 0, 0, 0))
+            g = ImageDraw.Draw(stick_im)
+            ink = (*rgba(self.c['text'])[:3], alpha)
+            sw = max(SS, round(w * SS * 0.08))
+            by = round(h * SS * 0.80)
+            for rx, top in ((0.28, 0.44), (0.50, 0.18), (0.72, 0.34)):
+                x = round(w * SS * rx)
+                g.line([(x, by), (x, round(h * SS * top))], fill=ink, width=sw)
+            g.line([(round(w * SS * 0.18), by), (round(w * SS * 0.82), by)], fill=ink, width=max(2, sw // 2))
+            chip.alpha_composite(stick_im.resize((w, h), Image.Resampling.LANCZOS))
+        else:
+            halo = (255, 255, 255, 235) if self.mode == 'dark' else rgba(self.c['strong_border'])
+            chip = rounded((w, h), self.d(4), (*halo[:3], round(halo[3] * alpha / 255)))
+            inner = rounded((w - 2 * ring, h - 2 * ring), max(1, self.d(4) - ring), (*rgb, alpha))
+            chip.alpha_composite(inner, (ring, ring))
+        pad = Image.new('RGBA', (w + self.d(6), h), (0, 0, 0, 0))
+        pad.alpha_composite(chip, (self.d(6), 0))
+        self.images[name] = ImageTk.PhotoImage(pad, master=self.root)
+        self._chip_lru[name] = None
+        while len(self._chip_lru) > _COLOR_CHIP_CACHE_LIMIT:
+            old, _ = self._chip_lru.popitem(last=False)
+            self.images.pop(old, None)
         return self.images[name]
 
     # ---------- plain tk widgets ----------

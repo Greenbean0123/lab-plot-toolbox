@@ -30,6 +30,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     env:
+      PYTHONDONTWRITEBYTECODE: '1'
       PYTHONNOUSERSITE: '1'
       PIP_DISABLE_PIP_VERSION_CHECK: '1'
       PYTHONIOENCODING: utf-8
@@ -86,13 +87,26 @@ jobs:
         run: python -c "import platform; assert platform.machine() == '${{ matrix.arch }}', platform.machine()"
 
       - name: Tests
+        shell: bash
         run: |
-          python tests/test_i18n.py
-          python -m unittest tests.test_backend_opt -v
-          python tests/test_phase.py
-          python tests/test_updates.py
-          python tests/test_gui.py
-          python tests/test_nmr.py
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+          import tempfile
+
+          with tempfile.TemporaryDirectory(prefix='labstudio-tests-', dir=os.environ['RUNNER_TEMP']) as folder:
+              env = dict(os.environ, LABSTUDIO_NO_UPDATE_CHECK='1')
+              for key, subdir in (('LABSTUDIO_DATA_DIR', 'data'), ('LOCALAPPDATA', 'local'), ('MPLCONFIGDIR', 'mpl')):
+                  path = Path(folder) / subdir
+                  path.mkdir()
+                  env[key] = str(path)
+              for suite in ('test_i18n', 'test_backend_opt', 'test_backend_audit_fixes', 'test_frontend_audit_fixes',
+                            'test_phase', 'test_updates', 'test_gui', 'test_nmr'):
+                  args = ['-m', 'unittest', 'tests.test_backend_opt', '-v'] if suite == 'test_backend_opt' else [f'tests/{suite}.py']
+                  subprocess.run([sys.executable, *args], env=env, check=True)
+          PY
 
       - name: Build Windows packages
         if: runner.os == 'Windows'
@@ -115,7 +129,7 @@ jobs:
           name: LabPlotToolbox-${{ runner.os }}-${{ matrix.arch || 'x64' }}
           path: |
             release/*
-            build/selftest-*.json
+            build/selftest-*-*-*.json
           if-no-files-found: error
           compression-level: 0
 
@@ -126,7 +140,7 @@ jobs:
           name: diagnostics-${{ runner.os }}-${{ matrix.arch || 'x64' }}
           path: |
             build/pyinstaller/**/warn-*.txt
-            build/selftest-*.json
+            build/selftest-*-*-*.json
           if-no-files-found: ignore
 
   publish:
@@ -143,7 +157,7 @@ jobs:
       - uses: actions/download-artifact@v7
         with:
           path: artifacts
-      - run: python -m pip install cryptography
+      - run: python -m pip install "cryptography==50.0.2"
       - name: Sign the update manifest
         env:
           LABSTUDIO_SIGNING_KEY: ${{ secrets.LABSTUDIO_SIGNING_KEY }}

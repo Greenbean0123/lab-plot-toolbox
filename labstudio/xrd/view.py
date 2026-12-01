@@ -7,6 +7,8 @@ import subprocess
 import sys
 import tkinter as tk
 import uuid
+from inspect import signature
+from io import StringIO
 from pathlib import Path
 from tkinter import ttk, filedialog, messagebox, colorchooser
 
@@ -22,7 +24,7 @@ from ..paths import DEMO_DATA, data_directory, legacy_xrd_directory
 from ..theme import rounded
 from ..widgets import (ToolLayout, Segmented, Form, PlotToolbar, Dialog, EmptyState, DropZone, ColorSwatch,
                        section, hint, button_row, ask_string, figure_canvas, fit_figure, mark_valid,
-                       bind_context_menu, bind_option_vertical)
+                       bind_context_menu, bind_option_vertical, copy_plot_image, write_csv_atomic)
 from ..i18n import T
 
 LABEL_DEFAULTS = {'font_size': 11, 'x_percent': 99.2, 'y_offset': 1.08, 'alignment': 'right'}
@@ -51,24 +53,24 @@ def discover(folder):
     def files(directory, extensions):
         if not directory.is_dir():
             return []
-        return sorted((p for p in directory.iterdir() if p.is_file() and p.suffix.lower() in extensions),
+        return sorted((p for p in directory.iterdir()
+                       if p.is_file() and p.suffix.lower() in extensions and not p.name.casefold().startswith('readme')),
                       key=lambda p: p.name.casefold())
-    samples = files(folder, ('.csv',)) + files(folder / 'patterns', ('.csv',))
-    cards = files(folder, ('.pdf', '.cif', '.xy')) + files(folder / 'references', ('.pdf', '.cif', '.xy', '.csv'))
+
+    root_samples, root_cards = [], []
+    if folder.is_dir():
+        for p in sorted(folder.iterdir(), key=lambda x: x.name.casefold()):
+            if (not p.is_file() or p.name.casefold().startswith('readme')
+                    or p.suffix.lower() not in ('.csv', '.pdf', '.cif', '.xy', '.txt', '.dat', '.asc')):
+                continue
+            kind = xrd_core.classify_xrd_file(p)
+            if kind == 'sample':
+                root_samples.append(p)
+            elif kind == 'card':
+                root_cards.append(p)
+    samples = root_samples + files(folder / 'patterns', ('.csv', '.txt', '.dat', '.xy', '.asc'))
+    cards = root_cards + files(folder / 'references', ('.pdf', '.cif', '.xy', '.csv'))
     return samples, cards
-
-
-def _classify_csv(path):
-    """Detect whether a dropped CSV is a reference card (2theta + intensity) or a sample pattern."""
-    try:
-        with open(path, encoding='utf-8-sig', newline='') as f:
-            header = {s.strip().lstrip('#').lower().replace(' ', '') for s in next(csv.reader(f), ())}
-        has_bkg = bool(header & {'bkg', 'background', 'bg'})
-        if not has_bkg and '2theta' in header and 'intensity' in header:
-            return 'card'
-    except OSError:
-        pass
-    return 'sample'
 
 
 def default_startup_folder(prefs):
@@ -127,6 +129,7 @@ class XRDView(ttk.Frame):
         self.rendered = {}
         self.canvas = None
         self._pending = None
+        self._startup_job = None
         self._drag = None
         self.loaded_defaults = False
         self.startup_ids = set()
@@ -134,6 +137,7 @@ class XRDView(ttk.Frame):
         layout = ToolLayout(self, self.theme, T('XRD 堆叠图谱'), T('样品图谱与标准卡片 (PDF / CIF / XY / CSV) 上下堆叠对照'))
         layout.action(T('导出数据…'), self.export_processed)
         layout.action(T('导出图片…'), self.export_image, accent=True)
+        layout.action(T('复制图片'), self.copy_image)
         layout.action(T('刷新预览'), lambda: self.draw())
         self.pages = Segmented(layout.controls, self.theme)
         self.pages.pack(fill='both', expand=True)
@@ -143,6 +147,7 @@ class XRDView(ttk.Frame):
         self.build_style(self.pages.add(T('颜色线宽')))
         self.build_startup(self.pages.add(T('启动数据')))
         self.build_preview(layout.preview)
+        self._initial_state_sig = self._state_signature()
         self.theme.subscribe(self.paint)
 
     # ---------- page: layers ----------
@@ -250,8 +255,28 @@ class XRDView(ttk.Frame):
     def var(self, key, default):
         v = tk.StringVar(self, value=default)
         self.vars[key] = v
-        v.trace_add('write', lambda *_: self.schedule())
+        if key in ('xmin', 'xmax', 'wavelength'):
+            v.trace_add('write', lambda *_: (self._on_match_param_changed(), self.schedule()))
+        else:
+            v.trace_add('write', lambda *_: self.schedule())
         return v
+
+    def _on_match_param_changed(self):
+        result = getattr(self, 'match', None)
+        if (not getattr(self, '_restoring', False) and result is not None
+                and result.get('signature') != self._match_signature()):
+            self._clear_match()
+
+    def _clear_match(self):
+        if getattr(self, 'match', None) is None:
+            return
+        self.match = None
+        if hasattr(self, 'phase_tree'):
+            self.phase_tree.delete(*self.phase_tree.get_children())
+        if hasattr(self, 'peak_tree'):
+            self.peak_tree.delete(*self.peak_tree.get_children())
+        if hasattr(self, 'match_summary'):
+            self.match_summary.set(T('尚未匹配'))
 
     def build_layout(self, page):
         body = section(page, T('坐标范围'), first=True)
@@ -338,12 +363,19 @@ class XRDView(ttk.Frame):
         self.palette_canvas.configure(height=self.theme.px(34))
         self.draw_palette()
         self.refresh_tree()
+        if hasattr(self, 'peak_tree') and self.peak_tree.winfo_exists():
+            self.peak_tree.tag_configure('none', foreground=self.theme.c['danger'])
+        self.fit()
 
     def on_show(self):
-        if not self.loaded_defaults:
-            self.loaded_defaults = True
+        if not self.loaded_defaults and self._startup_job is None:
             self.paint()
-            self.after(50, self.load_defaults)
+            self._startup_job = self.after(50, self._load_startup)
+
+    def _load_startup(self):
+        self._startup_job = None
+        if not self.loaded_defaults:
+            self.load_defaults()
 
     # ---------- layer list ----------
     def refresh_tree(self, select=None):
@@ -351,6 +383,7 @@ class XRDView(ttk.Frame):
             chosen = self.tree.selection()
             select = chosen[0] if chosen else None
         self.tree.delete(*self.tree.get_children())
+        self._active_row_images = []
         c = self.theme.c
         global_color = self.vars['color'].get() if 'color' in self.vars else '#0000dd'
         for layer in self.layers:
@@ -365,6 +398,7 @@ class XRDView(ttk.Frame):
                 color = c['text']
             chip = self.theme.color_chip(color if layer['kind'] == 'sample' else '#000000',
                                          faded=not layer['visible'], kind=layer['kind'])
+            self._active_row_images.append(chip)
             self.tree.insert('', 'end', iid=iid, tags=(iid,), image=chip, values=(
                 '●' if layer['visible'] else '○', T('图谱') if layer['kind'] == 'sample' else T('卡片'), layer['label']))
             self.tree.tag_configure(iid, foreground=c['text'] if layer['visible'] else c['faint'])
@@ -435,6 +469,7 @@ class XRDView(ttk.Frame):
             return
         if messagebox.askyesno(T('清空图层'), T('确定清空当前所有图层吗？'), parent=self.winfo_toplevel()):
             self.layers = []
+            self._clear_match()
             self.refresh_tree()
             self.draw(quiet=True)
 
@@ -485,16 +520,7 @@ class XRDView(ttk.Frame):
             return 'sample'
         if forced_kind == 'card' and ext in ('.pdf', '.cif', '.xy', '.csv'):
             return 'card'
-        classifier = getattr(xrd_core, 'classify_xrd_file', None)
-        if classifier is not None:
-            return classifier(path)
-        if ext in ('.pdf', '.cif', '.xy'):
-            return 'card'
-        if ext == '.csv':
-            return _classify_csv(path)
-        if ext in ('.txt', '.dat', '.asc') and path.name.lower() != 'readme.txt':
-            return 'sample'
-        return None
+        return xrd_core.classify_xrd_file(path)
 
     def handle_drop(self, paths, x_root=None, y_root=None):
         forced_kind = self._drop_target_kind(x_root, y_root)
@@ -505,7 +531,7 @@ class XRDView(ttk.Frame):
                 s, c = discover(p)
                 if not s and not c:
                     for child in sorted(p.iterdir(), key=lambda x: x.name.casefold()):
-                        if child.is_file():
+                        if child.is_file() and not child.name.casefold().startswith('readme'):
                             kind = self._classify_dropped_file(child, forced_kind)
                             if kind == 'sample':
                                 s.append(child)
@@ -550,6 +576,8 @@ class XRDView(ttk.Frame):
                 added = layer['id']
             except Exception as e:
                 errors.append(f'{Path(path).name}: {e}')
+        if added is not None:
+            self._clear_match()
         self.refresh_tree(added)
         if errors:
             self.app.status(T('部分文件无法读取'), 'error')
@@ -566,6 +594,7 @@ class XRDView(ttk.Frame):
         if i is None:
             return
         self.layers.pop(i)
+        self._clear_match()
         self.refresh_tree(self.layers[min(i, len(self.layers) - 1)]['id'] if self.layers else None)
         self.draw(quiet=True)
 
@@ -591,6 +620,7 @@ class XRDView(ttk.Frame):
     def set_all_visible(self, value):
         for layer in self.layers:
             layer['visible'] = value
+        self._clear_match()
         self.refresh_tree()
         self.draw(quiet=True)
 
@@ -683,6 +713,7 @@ class XRDView(ttk.Frame):
         layer = next((l for l in self.layers if l['id'] == row), None)
         if layer is not None:
             layer['visible'] = not layer['visible']
+            self._clear_match()
             self.refresh_tree(row)
             self.draw(quiet=True)
 
@@ -832,6 +863,7 @@ class XRDView(ttk.Frame):
         if ask and self.layers and not messagebox.askyesno(T('重新加载'), T('用启动文件夹的内容替换当前图层列表？')):
             return
         self.layers = []
+        self._clear_match()
         self.load_defaults()
         if not self.layers:
             self.refresh_tree()
@@ -840,11 +872,17 @@ class XRDView(ttk.Frame):
     def load_defaults(self, folder=None, shorten_labels=True):
         folder = Path(folder or self.startup_folder)
         samples, cards = discover(folder)
+        startup = folder == self.startup_folder
+        if startup:
+            self.loaded_defaults = True
+            self.startup_ids.clear()
+            self._initial_state_sig = ((), self._initial_state_sig[1])
         if not samples and not cards:
             self.app.status(T('启动文件夹中没有数据 · 可在「启动数据」页加载示例'), timeout=10000)
             return
         self.app.status(T('正在加载 {n} 个文件…').format(n=len(samples) + len(cards)), 'busy', timeout=None)
         errors = []
+        first = len(self.layers)
         for kind, paths in (('sample', samples), ('card', cards)):
             for path in paths:
                 try:
@@ -857,8 +895,9 @@ class XRDView(ttk.Frame):
                     self.layers.append(self.new_layer(kind, path, label))
                 except Exception as error:
                     errors.append(f'{path.name}: {error}')
-        if folder == Path(self.startup_folder):
-            self.startup_ids = {l['id'] for l in self.layers}
+        if startup:
+            self.startup_ids = {l['id'] for l in self.layers[first:]}
+            self._initial_state_sig = (self._state_signature()[0][first:], self._initial_state_sig[1])
         self.refresh_tree()
         self.draw(quiet=True)
         if errors:
@@ -869,11 +908,32 @@ class XRDView(ttk.Frame):
         if self.layers and not messagebox.askyesno(T('示例数据'), T('用示例数据替换当前图层列表？')):
             return
         self.layers = []
+        self._clear_match()
         self.load_defaults(DEMO_DATA / 'xrd', shorten_labels=False)
 
     def layers_from_startup(self):
         """True when the list only holds what the startup folder loads again automatically."""
         return {l['id'] for l in self.layers} == self.startup_ids
+
+    @staticmethod
+    def _numeric_key(text, parse=float):
+        try:
+            value = parse(text)
+        except ValueError:
+            return text
+        return value if parse is int or np.isfinite(value) else text
+
+    def _state_signature(self):
+        layers = tuple((l['id'], l['kind'], l['path'], l['label'], l['color'], l['visible'],
+                        tuple(sorted(l['style'].items()))) for l in self.layers)
+        params = tuple(self._numeric_key(v.get()) if key in NUMERIC else
+                       self._numeric_key(v.get(), int) if key == 'dpi' else v.get()
+                       for key, v in self.vars.items())
+        phase = tuple(self._numeric_key(v.get()) for v in self.phase_vars.values())
+        return layers, (params, phase, self.broaden_on.get(), self.mark_peaks.get())
+
+    def has_edits(self):
+        return self._state_signature() != self._initial_state_sig
 
     # ---------- page: phase identification ----------
     def build_phase(self, page):
@@ -892,11 +952,14 @@ class XRDView(ttk.Frame):
         body = section(page, T('物相匹配'))
         form = Form(body, self.theme, label_width=12)
         self.match_sample = tk.StringVar(self)
+        self.match_sample.trace_add('write', lambda *_: self._on_match_param_changed())
         self.sample_box = form.combo(T('样品图谱'), self.match_sample, [])
         for key, caption, default in (('tolerance', T('峰位容差 ± (°)'), '0.3'), ('prominence', T('寻峰阈值 (0–1)'), '0.05'),
                                       ('instrument', T('仪器展宽 (°)'), '0')):
             self.phase_vars[key] = tk.StringVar(self, value=default)
             self.phase_widgets[key] = form.entry(caption, self.phase_vars[key])
+        for key in ('tolerance', 'prominence', 'instrument', 'k'):
+            self.phase_vars[key].trace_add('write', lambda *_: self._on_match_param_changed())
         self.mark_peaks = tk.BooleanVar(self, value=True)
         form.check(T('在预览中标出峰的归属（不进入导出图）'), self.mark_peaks, lambda: self.draw(quiet=True))
         ttk.Button(body, text=T('匹配所有显示的卡片'), width=0, style='Accent.TButton', command=self.run_match).pack(fill='x', pady=(8, 0))
@@ -958,6 +1021,15 @@ class XRDView(ttk.Frame):
         self.sample_box.configure(values=list(choices))
         if self.match_sample.get() not in choices:
             self.match_sample.set(next(iter(choices), ''))
+        self._on_match_param_changed()
+
+    def _match_signature(self):
+        layer = self.sample_choices().get(self.match_sample.get())
+        sample = (layer['id'], layer['path'], layer['label']) if layer is not None else None
+        cards = tuple((l['id'], l['path'], l['label']) for l in self.layers if l['kind'] == 'card' and l['visible'])
+        variables = (*[self.vars[key] for key in ('xmin', 'xmax', 'wavelength')],
+                     *[self.phase_vars[key] for key in ('tolerance', 'prominence', 'instrument', 'k')])
+        return sample, cards, tuple(self._numeric_key(var.get()) for var in variables)
 
     def run_match(self):
         layer = self.sample_choices().get(self.match_sample.get())
@@ -990,14 +1062,18 @@ class XRDView(ttk.Frame):
             return
         self.match = dict(layer=layer['id'], sample=layer['label'], results=results, assignments=assignments,
                           sizes=[float(v) for v in sizes], tolerance=tolerance, prominence=prominence,
-                          instrument=instrument, k=k, wavelength=settings['wavelength'])
+                          instrument=instrument, k=k, wavelength=settings['wavelength'],
+                          signature=self._match_signature())
         self.show_match()
         self.draw(quiet=True)
         best = results[0]
         self.app.status(T('最佳匹配：{phase}（匹配度 {score}）').format(phase=best['label'], score=f"{best['score']:.0%}"), 'ok')
 
     def show_match(self):
+        self._on_match_param_changed()
         m = self.match
+        if m is None:
+            return
         self.phase_tree.delete(*self.phase_tree.get_children())
         for r in m['results']:
             self.phase_tree.insert('', 'end', values=(
@@ -1009,8 +1085,9 @@ class XRDView(ttk.Frame):
         for a, size in zip(m['assignments'], m['sizes']):
             best = a['matches'][0] if a['matches'] else None
             text = f"{best['label']} {best['hkl']}".strip() if best else T('未归属')
+            width = f"{a['fwhm']:.3f}" if np.isfinite(a['fwhm']) else '—'
             self.peak_tree.insert('', 'end', tags=() if best else ('none',), values=(
-                f"{a['two_theta']:.2f}", f"{a['fwhm']:.3f}", f'{size:.1f}' if np.isfinite(size) else '—', text))
+                f"{a['two_theta']:.2f}", width, f'{size:.1f}' if np.isfinite(size) else '—', text))
         finite = [v for v in m['sizes'] if np.isfinite(v)]
         unassigned = [f"{a['two_theta']:.2f}°" for a in m['assignments'] if not a['matches']]
         lines = [T('{sample}：找到 {n} 个峰。').format(sample=m['sample'], n=len(m['assignments']))]
@@ -1038,15 +1115,20 @@ class XRDView(ttk.Frame):
                 ax.text(a['two_theta'], y + 0.05, label, color=color, fontsize=7, ha='center', va='bottom', zorder=6)
 
     def export_match(self):
-        if not self.match:
+        self._on_match_param_changed()
+        m = self.match
+        if m is None:
             self.app.status(T('请先运行物相匹配'), 'error')
             return
         path = filedialog.asksaveasfilename(title=T('导出匹配结果 (CSV)…'), defaultextension='.csv', filetypes=[('CSV', '*.csv')])
         if not path:
             return
-        m = self.match
+        self._on_match_param_changed()
+        if self.match is not m:
+            self.app.status(T('请先运行物相匹配'), 'error')
+            return
         try:
-            with open(path, 'w', encoding='utf-8-sig', newline='') as stream:
+            with StringIO(newline='') as stream:
                 w = csv.writer(stream)
                 w.writerow(['sample', m['sample']])
                 w.writerow(['tolerance_deg', m['tolerance'], 'prominence', m['prominence'], 'instrument_fwhm_deg', m['instrument'],
@@ -1061,9 +1143,11 @@ class XRDView(ttk.Frame):
                 for a, size in zip(m['assignments'], m['sizes']):
                     best = a['matches'][0] if a['matches'] else {}
                     others = '; '.join(f"{x['label']} {x['hkl']}".strip() for x in a['matches'][1:])
-                    w.writerow([f"{a['two_theta']:.4f}", f"{a['height']:.4f}", f"{a['fwhm']:.4f}",
+                    width = f"{a['fwhm']:.4f}" if np.isfinite(a['fwhm']) else ''
+                    w.writerow([f"{a['two_theta']:.4f}", f"{a['height']:.4f}", width,
                                 f'{size:.2f}' if np.isfinite(size) else '', best.get('label', ''), best.get('hkl', ''),
                                 f"{best['delta']:.4f}" if best else '', others])
+                write_csv_atomic(path, stream.getvalue())
             self.app.status(T('已保存数据：{path}').format(path=path), 'ok')
         except Exception as e:
             messagebox.showerror(T('导出失败'), str(e))
@@ -1079,8 +1163,9 @@ class XRDView(ttk.Frame):
     # ---------- drawing ----------
     def settings(self):
         settings = {}
-        bad_key = None
         first_error = None
+        positive_keys = {'width_cm', 'height_cm', 'wavelength'}
+        nonneg_keys = {'frame_linewidth', 'pattern_linewidth', 'card_linewidth', 'reference_baseline_linewidth'}
         for key, var in self.vars.items():
             value = var.get()
             w = self.field_widgets.get(key)
@@ -1090,12 +1175,16 @@ class XRDView(ttk.Frame):
                 elif key == 'dpi':
                     v = int(value)
                     if v <= 0:
-                        raise ValueError('DPI must be a positive whole number')
+                        raise ValueError(T('DPI 必须是正整数。'))
                     settings[key] = v
                 elif key in NUMERIC:
                     v = float(value)
                     if not np.isfinite(v):
-                        raise ValueError(f'{key} must be finite')
+                        raise ValueError(T('参数 {name} 必须是有效的数字。').format(name=key))
+                    if key in positive_keys and v <= 0:
+                        raise ValueError(T('参数 {name} 必须大于零。').format(name=key))
+                    if key in nonneg_keys and v < 0:
+                        raise ValueError(T('参数 {name} 不能为负数。').format(name=key))
                     settings[key] = v
                 else:
                     settings[key] = value
@@ -1103,15 +1192,17 @@ class XRDView(ttk.Frame):
             except ValueError as err:
                 mark_valid(w, False)
                 if first_error is None:
-                    bad_key, first_error = key, err
+                    first_error = ValueError(T('参数 {name} 必须是有效的数字。').format(name=key)) if not value or str(err).startswith(('could not convert', 'invalid literal')) else err
         if first_error is not None:
             raise first_error
         # Cross-field validation
         if settings['xmax'] <= settings['xmin']:
             mark_valid(self.field_widgets.get('xmin'), False)
             mark_valid(self.field_widgets.get('xmax'), False)
+            raise ValueError(T('2θ 范围的最小值必须小于最大值。'))
         if settings['spacing'] < 1.05:
             mark_valid(self.field_widgets.get('spacing'), False)
+            raise ValueError(T('堆叠间距必须至少为 1.05。'))
         return settings
 
     def collect(self, settings):
@@ -1149,7 +1240,10 @@ class XRDView(ttk.Frame):
         try:
             settings = self.settings()
             samples, cards = self.collect(settings)
-            make_figure(samples, cards, **settings, fig=self.figure)
+            preview = {}
+            if 'preview_bins' in signature(make_figure).parameters:
+                preview['preview_bins'] = max(200, self.stage.winfo_width())
+            make_figure(samples, cards, **settings, **preview, fig=self.figure)
             self.mark_match(self.figure, settings)
         except Exception as e:
             if quiet:
@@ -1191,8 +1285,24 @@ class XRDView(ttk.Frame):
             fit_figure(self.canvas, self.stage, *self.rendered['inches'], theme=self.theme)
 
     # ---------- export ----------
+    def copy_image(self):
+        try:
+            settings = self.settings()
+            samples, cards = self.collect(settings)
+            if samples or cards:
+                copy_plot_image(self, make_figure(samples, cards, **settings))
+        except Exception as exc:
+            messagebox.showerror(T('复制图片失败'), str(exc))
+
     def export_image(self):
         if not self.draw():
+            return
+        r = self.rendered
+        w_in, h_in = r['inches']
+        dpi = r['settings']['dpi']
+        if w_in * dpi * h_in * dpi > 100_000_000:
+            mark_valid(self.field_widgets.get('dpi'), False)
+            messagebox.showerror(T('导出'), T('导出图片超过 1 亿像素，请减小尺寸或 DPI。'))
             return
         path = filedialog.asksaveasfilename(title=T('导出图片'), defaultextension='.png',
                                             filetypes=[(T('PNG 图片'), '*.png'), (T('PDF 矢量图'), '*.pdf'), (T('SVG 矢量图'), '*.svg')])
@@ -1203,9 +1313,8 @@ class XRDView(ttk.Frame):
             messagebox.showerror(T('导出'), T('请使用 .png、.pdf 或 .svg 扩展名。'))
             return
         try:
-            r = self.rendered
             fig = make_figure(r['samples'], r['cards'], **r['settings'])
-            fig.savefig(path, format=fmt, dpi=r['settings']['dpi'])
+            fig.savefig(path, format=fmt, dpi=dpi)
             self.app.status(T('已导出 {fmt}：{path}').format(fmt=fmt.upper(), path=path), 'ok')
         except Exception as e:
             messagebox.showerror(T('导出'), str(e))
@@ -1243,7 +1352,7 @@ class XRDView(ttk.Frame):
         self.draw()
 
     def close(self):
-        for job in (self._pending, self._fit_job):
+        for job in (self._pending, self._fit_job, self._startup_job):
             if job is not None:
                 self.after_cancel(job)
         self._pending = self._fit_job = None

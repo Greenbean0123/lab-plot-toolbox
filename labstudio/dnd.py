@@ -24,6 +24,7 @@ _OPEN_DOCUMENT = '::tk::mac::OpenDocument'
 _OPEN_DOCUMENTS = {}
 _LIVE_COCOA_TARGETS = {}
 _COCOA_METHODS = ()
+_COCOA_ACTIVE = False
 _SUPPORTED_IIDS = {
     UUID('00000000-0000-0000-C000-000000000046').bytes_le,  # IUnknown
     UUID('00000122-0000-0000-C000-000000000046').bytes_le,  # IDropTarget
@@ -239,6 +240,10 @@ class _ObjC:
         lib.sel_registerName.argtypes, lib.sel_registerName.restype = (ct.c_char_p,), ptr
         self.add_method = lib.class_addMethod
         self.add_method.argtypes, self.add_method.restype = (ptr, ptr, ptr, ct.c_char_p), ct.c_bool
+        self.instance_method = lib.class_getInstanceMethod
+        self.instance_method.argtypes, self.instance_method.restype = (ptr, ptr), ptr
+        self.superclass = lib.class_getSuperclass
+        self.superclass.argtypes, self.superclass.restype = (ptr,), ptr
         self.implementation = lib.class_getMethodImplementation
         self.implementation.argtypes, self.implementation.restype = (ptr, ptr), ptr
         self.address = ct.cast(lib.objc_msgSend, ptr).value
@@ -344,11 +349,13 @@ def _cocoa_content_view(objc, top, current):
 
 
 def _install_cocoa_methods(objc, cls):
-    global _COCOA_METHODS
+    global _COCOA_ACTIVE, _COCOA_METHODS
 
     def route(method, result, default):
         @ct.CFUNCTYPE(result, ct.c_void_p, ct.c_void_p, ct.c_void_p)
         def callback(view, selector, sender):
+            if not _COCOA_ACTIVE:
+                return default
             target = _LIVE_COCOA_TARGETS.get(view)
             if target is not None:
                 try:
@@ -367,11 +374,23 @@ def _install_cocoa_methods(objc, cls):
             (b'prepareForDragOperation:', b'B@:@', route('prepare', ct.c_bool, False)),
             (b'performDragOperation:', b'B@:@', route('perform', ct.c_bool, False)),
         )
+    missing = []
+    superclass = objc.superclass(cls)
     for name, signature, callback in _COCOA_METHODS:
         selector = objc.selector(name)
         address = ct.cast(callback, ct.c_void_p).value
-        if not objc.add_method(cls, selector, address, signature) and objc.implementation(cls, selector) != address:
+        method = objc.instance_method(cls, selector)
+        if method:
+            if objc.implementation(cls, selector) == address:
+                continue
+            if not superclass or method != objc.instance_method(superclass, selector):
+                return False
+        missing.append((selector, address, signature))
+    for selector, address, signature in missing:
+        objc.add_method(cls, selector, address, signature)
+        if objc.implementation(cls, selector) != address:
             return False
+    _COCOA_ACTIVE = True
     return True
 
 
@@ -531,9 +550,10 @@ class _OleDropTarget:
         class Interface(ct.Structure):
             _fields_ = [('lpVtbl', ct.POINTER(VTable))]
 
-        table = VTable(query(self.query_interface), ref(self.add_ref), ref(self.release),
-                       enter_drop(self.drag_enter), over(self.drag_over), leave(self.drag_leave), enter_drop(self.drop))
-        self.interface = Interface(ct.pointer(table))
+        self._callbacks = (query(self.query_interface), ref(self.add_ref), ref(self.release), enter_drop(self.drag_enter),
+                           over(self.drag_over), leave(self.drag_leave), enter_drop(self.drop))
+        self._table = VTable(*self._callbacks)
+        self.interface = Interface(ct.pointer(self._table))
         self.address = ct.addressof(self.interface)
         _LIVE_DROP_TARGETS[self.address] = self  # COM can retain the interface past RevokeDragDrop.
 
@@ -565,41 +585,52 @@ class _OleDropTarget:
     def drag_enter(self, this, data, keys, point, effect):
         self.has_files = False
         if self.active and data:
-            with suppress(OSError, ValueError, ct.ArgumentError):
+            with suppress(Exception):
                 self.has_files = self.data_method(data, 5, self.query_data)(data, ct.byref(self.format)) == 0
         return self.drag_over(this, keys, point, effect)
 
     def drag_over(self, this, keys, point, effect):
-        supported = self.active and self.has_files
-        effect[0] = int(supported)  # DROPEFFECT_COPY or DROPEFFECT_NONE
-        if supported:
-            self.schedule_drag(True, *_screen_point(point))
+        try:
+            if effect:
+                effect[0] = 0  # DROPEFFECT_NONE
+            if self.active and self.has_files:
+                self.schedule_drag(True, *_screen_point(point))
+                if effect:
+                    effect[0] = 1  # DROPEFFECT_COPY
+        except Exception:
+            return -2147467259  # E_FAIL
         return 0
 
     def drag_leave(self, this):
         self.has_files = False
         if self.active:
-            self.schedule_drag(False, None, None)
+            with suppress(Exception):
+                self.schedule_drag(False, None, None)
         return 0
 
     def drop(self, this, data, keys, point, effect):
-        self.has_files = False
-        effect[0] = 0
-        if not self.active:
-            return 0
-        paths = []
-        if data:
-            with suppress(OSError, ValueError, ct.ArgumentError):
-                stg = _StgMedium()
-                get = self.data_method(data, 3, self.get_data)
-                if get(data, ct.byref(self.format), ct.byref(stg)) == 0:
-                    try:
-                        if stg.tymed == 1 and stg.hGlobal:
-                            paths = self.read_paths(stg.hGlobal)
-                    finally:
-                        self.ole32.ReleaseStgMedium(ct.byref(stg))
-        self.schedule_drop(paths, *_screen_point(point))
-        effect[0] = int(bool(paths))
+        try:
+            self.has_files = False
+            if effect:
+                effect[0] = 0
+            if not self.active:
+                return 0
+            paths = []
+            if data:
+                with suppress(OSError, ValueError, ct.ArgumentError):
+                    stg = _StgMedium()
+                    get = self.data_method(data, 3, self.get_data)
+                    if get(data, ct.byref(self.format), ct.byref(stg)) == 0:
+                        try:
+                            if stg.tymed == 1 and stg.hGlobal:
+                                paths = self.read_paths(stg.hGlobal)
+                        finally:
+                            self.ole32.ReleaseStgMedium(ct.byref(stg))
+            self.schedule_drop(paths, *_screen_point(point))
+            if effect:
+                effect[0] = int(bool(paths))
+        except Exception:
+            return -2147467259  # E_FAIL
         return 0
 
     def close(self):

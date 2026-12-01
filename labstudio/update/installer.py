@@ -14,12 +14,15 @@ import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 import zipfile
+from contextlib import suppress
 from pathlib import Path, PurePosixPath
 
 from . import updater
+from .cleanup import remove
 
 
 def process_alive(pid):
@@ -102,24 +105,28 @@ def check_windows_executable(path):
 
 def prepare_replacement(package, target, release):
     staged = target.with_name(f'.labstudio-update-{uuid.uuid4().hex}{target.suffix}')
-    if release['asset']['format'] == 'exe':
-        check_windows_executable(package)
-        shutil.copy2(package, staged)
-        return staged
-    validate_zip(package)
-    extracted = package.parent / ('extract-' + uuid.uuid4().hex)
-    extracted.mkdir()
-    subprocess.run(['ditto', '-x', '-k', str(package), str(extracted)], check=True, timeout=120)
-    app = extracted / updater.APP_BUNDLE
-    info = plistlib.loads((app / 'Contents' / 'Info.plist').read_bytes())
-    if info.get('CFBundleIdentifier') != updater.BUNDLE_ID or info.get('CFBundleShortVersionString') != release['version']:
-        raise ValueError('The Mac application identity or version does not match the release.')
-    executable = app / 'Contents' / 'MacOS' / info['CFBundleExecutable']
-    expected_arch = release['platform'].split('-', 1)[1]
-    if expected_arch not in subprocess.check_output(['lipo', '-archs', str(executable)], text=True).split():
-        raise ValueError('The Mac application architecture does not match this computer.')
-    subprocess.run(['codesign', '--verify', '--deep', '--strict', str(app)], check=True, timeout=60)
-    shutil.copytree(app, staged, symlinks=True)
+    try:
+        if release['asset']['format'] == 'exe':
+            check_windows_executable(package)
+            shutil.copy2(package, staged)
+        else:
+            validate_zip(package)
+            with tempfile.TemporaryDirectory(dir=package.parent, prefix='extract-') as extracted:
+                subprocess.run(['ditto', '-x', '-k', str(package), extracted], check=True, timeout=120)
+                app = Path(extracted) / updater.APP_BUNDLE
+                info = plistlib.loads((app / 'Contents' / 'Info.plist').read_bytes())
+                if info.get('CFBundleIdentifier') != updater.BUNDLE_ID or info.get('CFBundleShortVersionString') != release['version']:
+                    raise ValueError('The Mac application identity or version does not match the release.')
+                executable = app / 'Contents' / 'MacOS' / info['CFBundleExecutable']
+                expected_arch = release['platform'].split('-', 1)[1]
+                if expected_arch not in subprocess.check_output(['lipo', '-archs', str(executable)], text=True).split():
+                    raise ValueError('The Mac application architecture does not match this computer.')
+                subprocess.run(['codesign', '--verify', '--deep', '--strict', str(app)], check=True, timeout=60)
+                shutil.copytree(app, staged, symlinks=True)
+    except Exception:
+        with suppress(OSError):
+            remove(staged)
+        raise
     return staged
 
 
@@ -136,7 +143,16 @@ def rename_with_retry(source, destination):
 
 
 def launch(target, health=None):
-    executable = target / 'Contents' / 'MacOS' / 'Lab Plot Toolbox' if target.suffix == '.app' else target
+    executable = target
+    if target.suffix == '.app':
+        contents = target / 'Contents'
+        name = 'Lab Plot Toolbox'
+        with suppress(FileNotFoundError, plistlib.InvalidFileException):
+            info = plistlib.loads((contents / 'Info.plist').read_bytes())
+            candidate = info.get('CFBundleExecutable') if isinstance(info, dict) else None
+            if isinstance(candidate, str) and candidate not in ('', '.', '..') and Path(candidate).name == candidate:
+                name = candidate
+        executable = contents / 'MacOS' / name
     env = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT='1')
     env.pop(updater.HEALTH_ENV, None)
     if health:
@@ -194,20 +210,26 @@ def run(job_path):
         if target.suffix != ('.app' if sys.platform == 'darwin' else '.exe'):
             raise ValueError('Invalid application target.')
         staged = prepare_replacement(package, target, release)
-        Path(job['ready']).write_text('ready')
-        deadline = time.monotonic() + 90
-        approval = Path(job['ready']).parent / 'install-approved'
-        cancellation = Path(job['ready']).parent / 'cancel'
-        pids = [int(job['parent_pid'])]
-        if sys.platform == 'win32':
-            pids.append(int(job['parent_bootloader_pid']))
-        while not approval.exists() or any(process_alive(pid) for pid in pids):
-            if cancellation.exists():
-                raise RuntimeError('Update installation was cancelled; the installed app was not changed.')
-            if time.monotonic() >= deadline:
-                raise TimeoutError('The running application did not exit; the update was not installed.')
-            time.sleep(0.25)
-        backup = replace_and_restart(target, staged, Path(job['health']))
+        try:
+            ready = Path(job['ready'])
+            ready.write_text('ready')
+            deadline = time.monotonic() + 90
+            approval, cancellation = ready.parent / 'install-approved', ready.parent / 'cancel'
+            pids = [int(job['parent_pid'])]
+            if sys.platform == 'win32':
+                pids.append(int(job['parent_bootloader_pid']))
+            while True:
+                if cancellation.exists():
+                    raise RuntimeError('Update installation was cancelled; the installed app was not changed.')
+                if approval.exists() and not any(process_alive(pid) for pid in pids):
+                    break
+                if time.monotonic() >= deadline:
+                    raise TimeoutError('The running application did not exit; the update was not installed.')
+                time.sleep(0.25)
+            backup = replace_and_restart(target, staged, Path(job['health']))
+        finally:
+            with suppress(OSError):
+                remove(staged)
         result_path.write_text(json.dumps({'success': True, 'backup': str(backup), 'helper_pid': os.getpid()}), encoding='utf-8')
     except Exception as error:
         result_path.write_text(json.dumps({'success': False, 'error': str(error)}), encoding='utf-8')

@@ -9,10 +9,10 @@ def compose(image, source, nm_per_pixel, roi, width=500, position=None,
     x0, y0, x1, y1 = map(int, roi)
     if not (0 <= x0 < x1 <= source.width and 0 <= y0 < y1 <= source.height):
         raise ValueError('Inset source rectangle must be inside the cleaned image')
-    width = int(width)
+    width = max(80, int(width))
     height = round(width * (y1-y0)/(x1-x0))
     border = int(border)
-    if width < 80 or height < 80 or width > w or height > h or not 1 <= border <= 20:
+    if height < 80 or width > w or height > h or not 1 <= border <= 20:
         raise ValueError('Inset must fit the image, be at least 80 px on each side, and border 1–20 px')
     left, top = position or (max(0, w-width-30), 30)
     left, top = int(left), int(top)

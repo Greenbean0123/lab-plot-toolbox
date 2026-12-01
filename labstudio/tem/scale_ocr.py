@@ -13,6 +13,11 @@ from PIL import Image, ImageOps
 from ..numerics import component_boxes  # same boxes as SciPy ndimage label + find_objects
 
 
+_SCALE_UNITS = {'nm': 1, 'um': 1000, 'μm': 1000, 'micron': 1000, 'microns': 1000,
+                'å': .1, 'angstrom': .1, 'angstroms': .1, 'ångström': .1, 'ångströms': .1}
+_UNIT_PATTERN = '|'.join((*_SCALE_UNITS, 'µm'))
+
+
 def parse_scale_text(lines, min_confidence=.5, default_unit=None):
     values = {}
     eligible = [item for item in lines if item.get('confidence') is None or item['confidence'] >= min_confidence]
@@ -20,7 +25,7 @@ def parse_scale_text(lines, min_confidence=.5, default_unit=None):
     fragments = [item['text'].strip() for item in eligible]
     if len(fragments) == 2:
         numbers = [s for s in fragments if re.fullmatch(r'\d+(?:[.,]\d+)?', s)]
-        units = [s for s in fragments if re.fullmatch(r'nm|[uµμ]m', s, re.I)]
+        units = [s for s in fragments if re.fullmatch(_UNIT_PATTERN, s, re.I)]
         if len(numbers) == len(units) == 1:
             eligible = [dict(text=numbers[0]+' '+units[0])]
     for item in eligible:
@@ -28,9 +33,9 @@ def parse_scale_text(lines, min_confidence=.5, default_unit=None):
         confidence = item.get('confidence')
         if confidence is not None and confidence < min_confidence:
             continue
-        for match in re.finditer(r'(?<![\w.])(\d+(?:[.,]\d+)?)\s*(nm|[uµμ]m)(?!\w)', text, re.I):
+        for match in re.finditer(rf'(?<![\w.])(\d+(?:[.,]\d+)?)\s*({_UNIT_PATTERN})(?!\w)', text, re.I):
             number = float(match[1].replace(',', '.'))
-            nm = number * (1 if match[2].lower() == 'nm' else 1000)
+            nm = number * _SCALE_UNITS[match[2].casefold()]
             if math.isfinite(nm) and nm > 0:
                 values[nm] = match[0]
     if not values and default_unit is not None:
@@ -39,7 +44,7 @@ def parse_scale_text(lines, min_confidence=.5, default_unit=None):
         unsupported = re.search(r'\b(?:pm|mm|cm|m)\b', text, re.I)
         if len(numbers) == 1 and not unsupported:
             number = float(numbers[0].replace(',', '.'))
-            nm = number * (1000 if default_unit == 'um' else 1)
+            nm = number * _SCALE_UNITS.get(default_unit.casefold(), 1)
             if nm > 0 and math.isfinite(nm):
                 values[nm] = f'{numbers[0]} {default_unit} (selected unit)'
     if len(values) != 1:
@@ -97,6 +102,8 @@ def mac_text(path):
                 continue
             candidate = send(candidates, 'firstObject')
             raw = send(send(candidate, 'string'), 'UTF8String', result=C.c_char_p)
+            if raw is None:
+                continue
             confidence = send(candidate, 'confidence', result=C.c_float)
             lines.append({'text': raw.decode('utf-8'), 'confidence': confidence})
         return lines
@@ -140,12 +147,21 @@ $stream.Dispose()
 '''
     import os
     env = dict(os.environ, TEM_OCR_IMAGE=str(Path(path).resolve()))
-    process = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', script],
-                             capture_output=True, text=True, encoding='utf-8-sig', env=env, timeout=30,
-                             creationflags=subprocess.CREATE_NO_WINDOW)
+    try:
+        process = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', script],
+                                 capture_output=True, text=True, encoding='utf-8-sig', env=env, timeout=30,
+                                 creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    except subprocess.TimeoutExpired as e:
+        raise ValueError('Windows text recognition timed out; enter the original scale label manually') from e
     if process.returncode:
         raise RuntimeError('Windows text recognition failed; enter the original nm label manually')
-    return [json.loads(process.stdout)]
+    try:
+        line = json.loads(process.stdout)
+    except json.JSONDecodeError as e:
+        raise ValueError('Windows text recognition returned invalid output; enter the original scale label manually') from e
+    if not isinstance(line, dict) or not isinstance(line.get('text'), str):
+        raise ValueError('Windows text recognition returned no text; enter the original scale label manually')
+    return [line]
 
 
 def read_scale_label(array, region, default_unit='nm'):
@@ -191,7 +207,7 @@ def read_scale_label(array, region, default_unit='nm'):
             nm, text = parse_scale_text(lines, default_unit=default_unit)
             # Vision often reports 0.5 for short scientific labels despite an
             # exact text match. Require agreement at a second rendering scale.
-            if any(item.get('confidence', 1) < .8 for item in lines):
+            if any((confidence := item.get('confidence')) is not None and confidence < .8 for item in lines):
                 alternate = Path(folder)/'original_label_check.png'
                 patch.resize((round(patch.width*.85), round(patch.height*.85)), Image.Resampling.LANCZOS).save(alternate)
                 check_lines = mac_text(alternate) if sys.platform == 'darwin' else windows_text(alternate)

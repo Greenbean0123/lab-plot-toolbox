@@ -5,6 +5,7 @@ import sys
 import tkinter as tk
 import traceback
 from pathlib import Path
+from threading import Condition, Lock
 from tkinter import ttk, messagebox
 
 from PIL import Image, ImageTk
@@ -19,6 +20,23 @@ from .i18n import T, LANGUAGES, app_name, get_language, set_language
 
 NAV_GLIDE_MS = 180  # accent bar glide (tool switches move it at once, before the page swap)
 SIDEBAR_SLIDE_MS = 240  # sidebar collapse / expand
+_WIN32_USER32 = None
+_UNDO_EXCLUDED_CLASSES = ('TEntry', 'TSpinbox', 'Invalid.TEntry', 'Invalid.TSpinbox', 'TCombobox', 'Entry', 'Text')
+
+
+def _win32_user32():
+    global _WIN32_USER32
+    if _WIN32_USER32 is None:
+        import ctypes as ct
+        from ctypes import wintypes as win
+
+        user32 = ct.WinDLL('user32')
+        user32.SendMessageW.argtypes = (win.HWND, win.UINT, win.WPARAM, win.LPARAM)
+        user32.SendMessageW.restype = ct.c_ssize_t
+        user32.RedrawWindow.argtypes = (win.HWND, ct.c_void_p, win.HRGN, win.UINT)
+        user32.RedrawWindow.restype = win.BOOL
+        _WIN32_USER32 = user32
+    return _WIN32_USER32
 
 TOOLS = [
     # key, nav label, nav caption, module, class
@@ -52,7 +70,7 @@ class LabStudio(tk.Tk):
         if icon_path.is_file():
             src = Image.open(icon_path).convert('RGBA')
             self._icon_sources['app'] = src
-            self.icons['app'] = ImageTk.PhotoImage(src.resize((64, 64), Image.Resampling.LANCZOS))
+            self.icons['app'] = ImageTk.PhotoImage(src.resize((64, 64), Image.Resampling.LANCZOS), master=self)
             if not (sys.platform == 'darwin' and getattr(sys, 'frozen', False)):
                 try:
                     self.iconphoto(True, self.icons['app'])
@@ -65,6 +83,8 @@ class LabStudio(tk.Tk):
         from .update.manager import UpdateManager
         self.updates = UpdateManager(self)
         self.tasks = TaskRunner(self)
+        self._active_tem_outputs = set()
+        self._tem_output_condition = Condition(Lock())
         self.views, self.nav_buttons = {}, {}
         self._restoring_snapshots = {}
         self.current = None
@@ -80,6 +100,7 @@ class LabStudio(tk.Tk):
         for mod in (('<Control-', '<Command-') if sys.platform == 'darwin' else ('<Control-',)):
             self.bind_all(f'{mod}o>', lambda e: self.shortcut('shortcut_open'))
             self.bind_all(f'{mod}s>', lambda e: self.shortcut('shortcut_save'))
+            self.bind_all(f'{mod}Shift-KeyPress-C>', lambda e: self.shortcut('copy_image'))
             self.bind_all(f'{mod}comma>', self.open_settings)
             self.bind_all(f'{mod}z>', self._shortcut_undo)
             self.bind_all(f'{mod}y>', self._shortcut_redo)
@@ -112,12 +133,12 @@ class LabStudio(tk.Tk):
         self._icon_scale_key = key
         if 'app' in self._icon_sources:
             bs = self.theme.px(28)
-            self.icons['brand'] = ImageTk.PhotoImage(self._icon_sources['app'].resize((bs, bs), Image.Resampling.LANCZOS))
+            self.icons['brand'] = ImageTk.PhotoImage(self._icon_sources['app'].resize((bs, bs), Image.Resampling.LANCZOS), master=self)
         icon_size = self.theme.px(26)
         for tool_key, *_ in TOOLS:
             if tool_key in self._icon_sources:
                 self.icons[tool_key] = ImageTk.PhotoImage(
-                    self._icon_sources[tool_key].resize((icon_size, icon_size), Image.Resampling.LANCZOS))
+                    self._icon_sources[tool_key].resize((icon_size, icon_size), Image.Resampling.LANCZOS), master=self)
 
     def _on_theme_changed(self):
         if self.theme.factor != self._sidebar_factor:
@@ -309,12 +330,18 @@ class LabStudio(tk.Tk):
     def _instantiate_view(self, spec):
         key, _, _, module_name, class_name = spec
         view = getattr(importlib.import_module(module_name), class_name)(self.stage, self)
-        snap = self._restoring_snapshots.pop(key, None)
+        snap = self._restoring_snapshots.get(key)
         if snap is not None:
             try:
                 state_sync.restore_view_state(key, view, snap)
             except Exception:
-                traceback.print_exc()
+                try:
+                    view.close()
+                finally:
+                    self.cancel_timers_of([view])
+                    view.destroy()
+                raise
+            del self._restoring_snapshots[key]
         return view
 
     def schedule_preload(self):
@@ -429,8 +456,7 @@ class LabStudio(tk.Tk):
         widget.update_idletasks()
         if sys.platform == 'win32':
             try:
-                import ctypes
-                ctypes.windll.user32.RedrawWindow(int(widget.winfo_id()), None, None, 0x0100 | 0x0080)
+                _win32_user32().RedrawWindow(int(widget.winfo_id()), None, None, 0x0100 | 0x0080)
             except Exception:
                 pass
         while widget.tk.dooneevent(_tkinter.WINDOW_EVENTS | _tkinter.DONT_WAIT):
@@ -450,9 +476,8 @@ class LabStudio(tk.Tk):
         if sys.platform != 'win32':
             return
         try:
-            import ctypes
             hwnd = int(widget.winfo_id())
-            user32 = ctypes.windll.user32
+            user32 = _win32_user32()
             user32.SendMessageW(hwnd, 0x000B, 0 if frozen else 1, 0)  # WM_SETREDRAW
             if not frozen:
                 user32.RedrawWindow(hwnd, None, None, 0x0001 | 0x0004 | 0x0080 | 0x0100)
@@ -465,16 +490,18 @@ class LabStudio(tk.Tk):
             getattr(view, name)()
             return 'break'
 
-    def _shortcut_undo(self, event):
-        if event.widget is not None and event.widget.winfo_class() in ('TEntry', 'TSpinbox', 'Invalid.TEntry', 'Invalid.TSpinbox', 'Entry', 'Text'):
+    def _shortcut_undo(self, event=None):
+        widget = getattr(event, 'widget', None) if event is not None else self.focus_get()
+        if widget is not None and widget.winfo_class() in _UNDO_EXCLUDED_CLASSES:
             return
         view = self.views.get(self.current)
         if view is not None and hasattr(view, 'undo'):
             view.undo()
             return 'break'
 
-    def _shortcut_redo(self, event):
-        if event.widget is not None and event.widget.winfo_class() in ('TEntry', 'TSpinbox', 'Invalid.TEntry', 'Invalid.TSpinbox', 'Entry', 'Text'):
+    def _shortcut_redo(self, event=None):
+        widget = getattr(event, 'widget', None) if event is not None else self.focus_get()
+        if widget is not None and widget.winfo_class() in _UNDO_EXCLUDED_CLASSES:
             return
         view = self.views.get(self.current)
         if view is not None and hasattr(view, 'redo'):
@@ -530,15 +557,22 @@ class LabStudio(tk.Tk):
     def change_language(self, lang):
         if lang == get_language() or lang not in LANGUAGES:
             return
+        snapshots = self._capture_snapshots()
         self.prefs.set('language', lang)
         set_language(lang)
         self.updates.refresh_language()
-        self.rebuild(preserve_state=True)
+        self.rebuild(snapshots=snapshots)
 
-    def rebuild(self, preserve_state=True):
+    def _capture_snapshots(self):
+        snapshots = dict(getattr(self, '_restoring_snapshots', {}) or {})
+        snapshots.update(state_sync.capture_all_views(self.views))
+        return snapshots
+
+    def rebuild(self, preserve_state=True, *, snapshots=None):
         """Recreate every widget in the active language while preserving open data and settings."""
         tool = self.current
-        snapshots = state_sync.capture_all_views(self.views) if preserve_state else {}
+        if snapshots is None:
+            snapshots = self._capture_snapshots() if preserve_state else {}
         self.tasks.cancel()
         for view in self.views.values():
             if hasattr(view, 'close'):
@@ -587,13 +621,12 @@ class LabStudio(tk.Tk):
         file_menu = tk.Menu(menubar, tearoff=False)
         file_menu.add_command(label=T('打开…'), accelerator='Command-O', command=lambda: self.shortcut('shortcut_open'))
         file_menu.add_command(label=T('保存 / 导出…'), accelerator='Command-S', command=lambda: self.shortcut('shortcut_save'))
+        file_menu.add_command(label=T('复制图片'), accelerator='Shift-Command-C', command=lambda: self.shortcut('copy_image'))
         menubar.add_cascade(label=T('文件'), menu=file_menu)
 
         edit_menu = tk.Menu(menubar, tearoff=False)
-        edit_menu.add_command(label=T('撤销'), accelerator='Command-Z',
-                              command=lambda: getattr(self.views.get(self.current), 'undo', lambda: None)())
-        edit_menu.add_command(label=T('重做'), accelerator='Shift-Command-Z',
-                              command=lambda: getattr(self.views.get(self.current), 'redo', lambda: None)())
+        edit_menu.add_command(label=T('撤销'), accelerator='Command-Z', command=self._shortcut_undo)
+        edit_menu.add_command(label=T('重做'), accelerator='Shift-Command-Z', command=self._shortcut_redo)
         edit_menu.add_separator()
         for label, accel, virt in ((T('剪切'), 'Command-X', '<<Cut>>'), (T('复制'), 'Command-C', '<<Copy>>'),
                                    (T('粘贴'), 'Command-V', '<<Paste>>'), (T('全选'), 'Command-A', '<<SelectAll>>')):
@@ -672,7 +705,7 @@ class LabStudio(tk.Tk):
                 setattr(self, name, None)
 
     def request_close(self):
-        if state_sync.has_unsaved_work(self.views):
+        if state_sync.has_unsaved_work(self.views, self._restoring_snapshots):
             if not messagebox.askyesno(T('退出确认'), T('当前有打开的数据或未导出的修改，确定要退出吗？'), parent=self):
                 return
         self.close()
@@ -690,14 +723,22 @@ class LabStudio(tk.Tk):
                     view.close()
                 except Exception:
                     traceback.print_exc()
+        for job in self.tk.splitlist(self.tk.call('after', 'info')):
+            try:
+                self.after_cancel(job)
+            except tk.TclError:
+                pass
         self.destroy()
 
 
 def main():
     if os.name == 'nt':
         try:
-            import ctypes
-            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+            import ctypes as ct
+            shcore = ct.WinDLL('shcore')
+            shcore.SetProcessDpiAwareness.argtypes = (ct.c_int,)
+            shcore.SetProcessDpiAwareness.restype = ct.c_long
+            shcore.SetProcessDpiAwareness(1)
         except Exception:
             pass
     tool = sys.argv[1] if len(sys.argv) > 1 else None

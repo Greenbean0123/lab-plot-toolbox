@@ -14,11 +14,27 @@ from pathlib import Path
 
 
 def run(report_path):
+    with tempfile.TemporaryDirectory(prefix='labstudio-selftest-') as folder:
+        work = Path(folder)
+        local = work / 'local'
+        local.mkdir()
+        isolated = {'LABSTUDIO_DATA_DIR': str(work / 'data'), 'LABSTUDIO_NO_UPDATE_CHECK': '1',
+                    'LOCALAPPDATA': str(local)}
+        previous = {key: os.environ.get(key) for key in isolated}
+        os.environ.update(isolated)
+        try:
+            return _run(report_path, work)
+        finally:
+            for key, value in previous.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+
+
+def _run(report_path, work):
     report = {'success': False, 'checks': [], 'platform': platform.platform(), 'machine': platform.machine(),
               'python': sys.version.split()[0], 'frozen': bool(getattr(sys, 'frozen', False))}
-    work = Path(tempfile.mkdtemp(prefix='labstudio-selftest-'))
-    os.environ['LABSTUDIO_DATA_DIR'] = str(work / 'data')  # never touch the user's preferences
-    os.environ['LABSTUDIO_NO_UPDATE_CHECK'] = '1'
     app = None
 
     def check(name, ok, detail=''):

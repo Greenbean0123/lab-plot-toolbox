@@ -83,8 +83,8 @@ def version_file():
     return path
 
 
-def self_test(executable):
-    report = ROOT / 'build' / f'selftest-{SYSTEM.lower()}-{ARCH}.json'
+def self_test(executable, variant):
+    report = ROOT / 'build' / f'selftest-{SYSTEM.lower()}-{ARCH}-{variant}.json'
     report.unlink(missing_ok=True)
     print(f'> self-test {executable}', flush=True)
     result = subprocess.run([str(executable), '--self-test', str(report)], timeout=600)
@@ -107,12 +107,12 @@ def build_windows(onefile):
     RELEASE.mkdir(exist_ok=True)
     if onefile:
         exe = ROOT / 'dist' / f'{NAME}.exe'
-        self_test(exe)
+        self_test(exe, 'onefile')
         target = RELEASE / f'LabPlotToolbox-{VERSION}-Windows-{ARCH}.exe'
         shutil.copy2(exe, target)
     else:
         folder = ROOT / 'dist' / NAME
-        self_test(folder / f'{NAME}.exe')
+        self_test(folder / f'{NAME}.exe', 'onedir')
         target = Path(shutil.make_archive(str(RELEASE / f'LabPlotToolbox-{VERSION}-Windows-{ARCH}'), 'zip', folder.parent, NAME))
     print(f'Built {target.name}: {size_mb(target):.1f} MB', flush=True)
 
@@ -135,7 +135,7 @@ def build_mac(xrd_compat=False):
                 ])
     plist.write_bytes(plistlib.dumps(info))
     run(['codesign', '--force', '--deep', '--sign', '-', app])  # ad-hoc signature (not notarized)
-    self_test(app / 'Contents' / 'MacOS' / name)
+    self_test(app / 'Contents' / 'MacOS' / name, 'xrd-compat' if xrd_compat else 'app')
     RELEASE.mkdir(exist_ok=True)
     if xrd_compat:
         path = RELEASE / f'LabPlotToolbox-{VERSION}-macOS-{ARCH}-XRD-Plotter-update.zip'
@@ -147,12 +147,13 @@ def build_mac(xrd_compat=False):
     zip_path = RELEASE / f'{stem}.zip'
     zip_path.unlink(missing_ok=True)
     run(['ditto', '-c', '-k', '--sequesterRsrc', '--keepParent', app, zip_path])
-    stage = Path(tempfile.mkdtemp(prefix='dmg-'))
-    shutil.copytree(app, stage / app.name, symlinks=True)
-    (stage / 'Applications').symlink_to('/Applications')
     dmg = RELEASE / f'{stem}.dmg'
     dmg.unlink(missing_ok=True)
-    run(['hdiutil', 'create', '-volname', NAME, '-srcfolder', stage, '-ov', '-format', 'UDZO', dmg])
+    with tempfile.TemporaryDirectory(prefix='dmg-') as folder:
+        stage = Path(folder)
+        shutil.copytree(app, stage / app.name, symlinks=True)
+        (stage / 'Applications').symlink_to('/Applications')
+        run(['hdiutil', 'create', '-volname', NAME, '-srcfolder', stage, '-ov', '-format', 'UDZO', dmg])
     for path in (zip_path, dmg):
         print(f'Built {path.name}: {size_mb(path):.1f} MB', flush=True)
 

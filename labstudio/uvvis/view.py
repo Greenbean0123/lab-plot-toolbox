@@ -8,13 +8,19 @@ from tkinter import ttk, filedialog, messagebox, colorchooser
 from matplotlib.figure import Figure
 from matplotlib.ticker import AutoMinorLocator
 
+from . import core
 from .core import MODES, read_spectrum, normalize
 from ..widgets import (ToolLayout, Segmented, Form, PlotToolbar, EmptyState, section, hint, button_row,
-                       ask_string, figure_canvas, fit_figure, mark_valid, enable_tree_reorder)
+                       ask_string, figure_canvas, fit_figure, mark_valid, enable_tree_reorder, copy_plot_image)
 from ..i18n import T
 
 COLORS = ['#176b87', '#dc6546', '#4b9664', '#8a65b5', '#bd9532', '#3c5a99', '#c2457a', '#5f7d2b']
 MODE_TEXT = [(MODES[0], '各曲线全局最大值 = 1'), (MODES[1], '指定波长区间内最大值 = 1'), (MODES[2], '原始吸光度（不归一化）')]
+NORMALIZATION_ERRORS = {
+    'Normalization range must have a finite minimum below its maximum.': '归一化区间的最小值和最大值必须有限，且最小值小于最大值。',
+    'No data points inside the normalization range.': '归一化区间内没有数据点。',
+    'Normalization requires a positive maximum absorbance.': '归一化要求最大吸光度大于零。',
+}
 
 
 class UVVisView(ttk.Frame):
@@ -24,12 +30,15 @@ class UVVisView(ttk.Frame):
         super().__init__(parent)
         self.app, self.theme = app, app.theme
         self.spectra = []
+        self._color_seq = 0
+        self._suppress_schedule = False
         self.vars = {}
         self.field_widgets = {}
         self._pending = None
         layout = ToolLayout(self, self.theme, T('UV-Vis 吸收光谱'), T('导入多条光谱，统一归一化后叠加比较；导出图片或处理后的数据'))
         layout.action(T('导出数据…'), self.export_data)
         layout.action(T('导出图片…'), self.export_figure, accent=True)
+        layout.action(T('复制图片'), self.copy_image)
         self.layout = layout
         pages = self.pages = Segmented(layout.controls, self.theme)
         pages.pack(fill='both', expand=True)
@@ -118,7 +127,6 @@ class UVVisView(ttk.Frame):
         info.pack(side='left', fill='x', expand=True)
         info.bind('<Configure>', lambda e: info.configure(wraplength=max(200, e.width)))
         self.figure = Figure(figsize=(9, 5.5), dpi=100, facecolor='white', layout='tight')
-        self.ax = self.figure.add_subplot(111)
         self.stage = ttk.Frame(parent, style='Preview.TFrame')
         self.stage.pack(fill='both', expand=True, padx=self.theme.px(16), pady=self.theme.px(12))
         self.canvas = figure_canvas(self.figure, self.stage)
@@ -132,6 +140,8 @@ class UVVisView(ttk.Frame):
 
     def paint(self):
         self.refresh_list()
+        if self.spectra:
+            self.fit_preview()
 
     # ---------- list ----------
     def refresh_list(self, select=None):
@@ -139,9 +149,12 @@ class UVVisView(ttk.Frame):
             chosen = self.tree.selection()
             select = int(chosen[0]) if chosen else None
         self.tree.delete(*self.tree.get_children())
+        self._active_row_images = []
         for i, curve in enumerate(self.spectra):
             tag = f'c{i}'
-            self.tree.insert('', 'end', iid=str(i), tags=(tag,), image=self.theme.color_chip(curve['color'], faded=not curve['show']), values=(
+            chip = self.theme.color_chip(curve['color'], faded=not curve['show'])
+            self._active_row_images.append(chip)
+            self.tree.insert('', 'end', iid=str(i), tags=(tag,), image=chip, values=(
                 '●' if curve['show'] else '○', '●' if curve['export'] else '○', curve['label']))
             self.tree.tag_configure(tag, foreground=self.theme.c['text'] if curve['show'] else self.theme.c['faint'])
         if select is not None and 0 <= select < len(self.spectra):
@@ -156,9 +169,8 @@ class UVVisView(ttk.Frame):
         order = [int(i) for i in new_iids]
         if order != list(range(len(self.spectra))):
             sel = self.selected()
-            moved_item = self.spectra[sel] if sel is not None else None
             self.spectra = [self.spectra[i] for i in order]
-            new_sel = self.spectra.index(moved_item) if moved_item in self.spectra else None
+            new_sel = order.index(sel) if sel in order else None
             self.refresh_list(new_sel)
             self.update_plot(quiet=True)
 
@@ -172,6 +184,8 @@ class UVVisView(ttk.Frame):
         return 'break'
 
     def tree_click(self, event):
+        if getattr(self.tree, '_reorder_dragged', False):
+            return
         row = self.tree.identify_row(event.y)
         column = self.tree.identify_column(event.x)
         if not row or column not in ('#1', '#2') or not self.tree.exists(row):
@@ -207,12 +221,18 @@ class UVVisView(ttk.Frame):
         for path in paths:
             try:
                 x, y = read_spectrum(path)
-                self.spectra.append(dict(x=x, y=y, label=Path(path).stem, color=COLORS[len(self.spectra) % len(COLORS)],
+                color = COLORS[self._color_seq % len(COLORS)]
+                self._color_seq += 1
+                self.spectra.append(dict(x=x, y=y, label=Path(path).stem, color=color,
                                          show=True, export=True, path=path))
             except Exception as exc:
                 errors.append(f'{Path(path).name}: {exc}')
         if len(self.spectra) == 1 and not self.vars['title'].get():
-            self.vars['title'].set(self.spectra[0]['label'])
+            self._suppress_schedule = True
+            try:
+                self.vars['title'].set(self.spectra[0]['label'])
+            finally:
+                self._suppress_schedule = False
         self.refresh_list(len(self.spectra) - 1 if self.spectra else None)
         self.update_plot()
         if errors:
@@ -260,10 +280,10 @@ class UVVisView(ttk.Frame):
         try:
             number = float(value)
             if not math.isfinite(number):
-                raise ValueError('Limits must be finite numbers.')
-        except ValueError:
+                raise ValueError
+        except ValueError as exc:
             mark_valid(w, False)
-            raise
+            raise ValueError(T('坐标范围必须是有限的数字。')) from exc
         mark_valid(w, True)
         return number
 
@@ -300,7 +320,8 @@ class UVVisView(ttk.Frame):
             try:
                 values, peak = normalize(curve['x'], curve['y'], mode, low, high)
             except ValueError as exc:
-                raise ValueError(f"{curve['label']}: {exc}") from exc
+                reason = T(NORMALIZATION_ERRORS.get(str(exc), str(exc)))
+                raise ValueError(f"{curve['label']}: {reason}") from exc
             processed.append((curve, values, peak))
         return limits, processed
 
@@ -308,8 +329,12 @@ class UVVisView(ttk.Frame):
         limits, processed = self.prepare(purpose)
         figure.clear()
         ax = figure.add_subplot(111)
+        decimate = getattr(core, 'decimate_spectrum', None) if purpose == 'show' else None
         for curve, y, peak in processed:
-            ax.plot(curve['x'], y, color=curve['color'], linewidth=1.8, label=curve['label'])
+            x = curve['x']
+            if decimate is not None and len(x) > 8000:
+                x, y = decimate(x, y, max(200, self.stage.winfo_width()))
+            ax.plot(x, y, color=curve['color'], linewidth=1.8, label=curve['label'])
         ax.set_title(self.vars['title'].get(), fontsize=19, pad=20)
         xlabel = self.vars['xlabel'].get().strip() if 'xlabel' in self.vars else 'Wavelength (nm)'
         default_ylabel = 'Absorbance (a.u.)' if self.mode.get() == MODES[2] else 'Normalized absorbance (a.u.)'
@@ -333,6 +358,8 @@ class UVVisView(ttk.Frame):
         return processed
 
     def schedule(self, *_):
+        if self._suppress_schedule:
+            return
         if self._pending is not None:
             self.after_cancel(self._pending)
         self._pending = self.after(380, lambda: self.update_plot(quiet=True))
@@ -385,16 +412,22 @@ class UVVisView(ttk.Frame):
         fit_figure(self.canvas, self.stage, width, height, theme=self.theme)
 
     # ---------- export ----------
-    def export_figure(self):
+    def export_figure(self, *, copy=False):
         try:
             width, height, dpi = self.dimensions()
             figure = Figure(figsize=(width, height), dpi=100, facecolor='white', layout='tight')
             processed = self.draw_on(figure, 'export')
         except Exception as exc:
-            messagebox.showerror(T('导出失败'), str(exc))
+            messagebox.showerror(T('复制图片失败') if copy else T('导出失败'), str(exc))
             return
         if not processed:
             messagebox.showinfo(T('导出'), T('没有勾选「导出」的光谱。'))
+            return
+        if copy:
+            try:
+                copy_plot_image(self, figure)
+            except Exception as exc:
+                messagebox.showerror(T('复制图片失败'), str(exc))
             return
         path = filedialog.asksaveasfilename(title=T('导出图片'), defaultextension='.png',
                                             filetypes=[('PNG', '*.png'), ('PDF', '*.pdf'), ('SVG', '*.svg')])
@@ -404,6 +437,9 @@ class UVVisView(ttk.Frame):
                 self.app.status(T('已保存图片：{path}').format(path=path), 'ok')
             except Exception as exc:
                 messagebox.showerror(T('导出失败'), str(exc))
+
+    def copy_image(self):
+        self.export_figure(copy=True)
 
     def export_data(self):
         try:

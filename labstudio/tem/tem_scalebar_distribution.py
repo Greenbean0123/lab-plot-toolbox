@@ -1,7 +1,11 @@
 """TEM annotation and diameter histograms; see --help and README.md."""
+from __future__ import annotations
+
 import argparse
 import copy
 import csv
+from contextlib import closing
+from io import StringIO
 import json
 import math
 from pathlib import Path
@@ -11,13 +15,15 @@ import numpy as np
 import tifffile
 from PIL import Image, ImageDraw, ImageFont
 from ..numerics import normal_fit, normal_pdf  # same results as SciPy norm.fit / norm.pdf
-import matplotlib
-matplotlib.use('Agg')
-matplotlib.rcParams.update({'svg.fonttype': 'none', 'pdf.fonttype': 42})
-import matplotlib.pyplot as plt
+from ..paths import atomic_output, decode_text
+from matplotlib.backends.backend_agg import FigureCanvasAgg
+from matplotlib.figure import Figure
 # Explicit import also makes the optional PDF writer visible to PyInstaller.
 from matplotlib.backends import backend_pdf  # noqa: F401
 from matplotlib.backends import backend_svg  # noqa: F401
+
+
+MAX_RENDER_PIXELS = 100_000_000
 
 
 def positive(s):
@@ -29,31 +35,46 @@ def positive(s):
 
 def calibration(tf):
     """Use explicit physical units only; ordinary TIFF print resolution is ignored."""
-    units = {'nm': 1, 'um': 1000, 'µm': 1000, 'μm': 1000, 'mm': 1e6, 'm': 1e9}
+    units = {'nm': 1, 'um': 1000, 'µm': 1000, 'μm': 1000, 'micron': 1000, 'microns': 1000,
+             'å': .1, 'angstrom': .1, 'ångström': .1, 'mm': 1e6, 'm': 1e9}
     if tf.ome_metadata:
-        root = ET.fromstring(tf.ome_metadata)
-        p = root.find('.//{*}Pixels')
+        try:
+            p = ET.fromstring(tf.ome_metadata).find('.//{*}Pixels')
+        except ET.ParseError:
+            p = None
         if p is not None and p.get('PhysicalSizeX'):
-            ux = p.get('PhysicalSizeXUnit', 'µm')
-            uy = p.get('PhysicalSizeYUnit', ux)
+            ux = p.get('PhysicalSizeXUnit', 'µm').strip().lower()
+            uy = p.get('PhysicalSizeYUnit', 'µm').strip().lower()
             if ux in units and uy in units:
-                x = float(p.get('PhysicalSizeX')) * units[ux]
-                y = float(p.get('PhysicalSizeY', p.get('PhysicalSizeX'))) * units[uy]
-                if not np.isclose(x, y, rtol=0.001):
-                    raise ValueError('Anisotropic pixels: resample before drawing a scale bar')
-                return x, 'OME PhysicalSizeX'
+                try:
+                    x = float(p.get('PhysicalSizeX')) * units[ux]
+                    y = float(p.get('PhysicalSizeY')) * units[uy] if 'PhysicalSizeY' in p.attrib else x
+                except ValueError:
+                    pass
+                else:
+                    if math.isfinite(x) and math.isfinite(y) and min(x, y) > 0:
+                        if not math.isclose(x, y, rel_tol=1e-4):
+                            raise ValueError('Anisotropic pixels: resample before drawing a scale bar')
+                        return x, 'OME PhysicalSizeX'
     md = tf.imagej_metadata or {}
-    unit = str(md.get('unit', '')).lower()
-    tag = tf.pages[0].tags.get('XResolution')
-    if unit in units and tag:
-        num, den = tag.value
-        return units[unit] * den / num, 'ImageJ unit / XResolution'
-    desc = tf.pages[0].description
+    unit = str(md.get('unit', '')).strip().lower()
+    page = tf.pages[0]
+    xres, yres = page.tags.get('XResolution'), page.tags.get('YResolution')
+    if unit in units and xres:
+        num, den = xres.value
+        ynum, yden = yres.value if yres else (num, den)
+        if num > 0 and den > 0 and ynum > 0 and yden > 0:
+            if not math.isclose(den / num, yden / ynum, rel_tol=0.001):
+                raise ValueError('Anisotropic pixels: resample before drawing a scale bar')
+            return units[unit] * den / num, 'ImageJ unit / XResolution'
+    desc = page.description
     if desc:
         try:
             obj = json.loads(desc)
             if 'nm_per_pixel' in obj:
-                return float(obj['nm_per_pixel']), 'JSON nm_per_pixel'
+                scale = float(obj['nm_per_pixel'])
+                if math.isfinite(scale) and scale > 0:
+                    return scale, 'JSON nm_per_pixel'
         except (ValueError, TypeError):
             pass
     return None, None
@@ -108,21 +129,142 @@ def progress(args, value, message):
         callback(value, message)
 
 
-def redraw(path, args, render_only=False):
-    progress(args, 5, 'Reading TEM image')
+def _grayscale_u8(array):
+    floating = array.dtype.kind == 'f'
+    if floating:
+        finite = np.isfinite(array)
+        if not finite.any():
+            return np.zeros(array.shape, dtype=np.uint8)
+        low = float(array.min(where=finite, initial=np.inf))
+        high = float(array.max(where=finite, initial=-np.inf))
+    else:
+        low, high = int(array.min()), int(array.max())
+    if high == low:
+        level = 128 if high > 0 else 0
+        return np.where(finite, np.uint8(level), np.uint8(0)) if floating else np.full(array.shape, level, np.uint8)
+    result = np.empty(array.shape, dtype=np.uint8)
+    rows = max(1, (256 * 1024) // array.shape[1])
+    wide_integer = not floating and array.dtype.itemsize == 8
+    span = high - low
+    halve = not math.isfinite(span)
+    if halve:
+        low, span = low / 2, high / 2 - low / 2
+    for start in range(0, len(array), rows):
+        section = slice(start, start + rows)
+        if wide_integer:
+            offsets = array[section].astype(np.uint64) - np.uint64(low % (1 << 64))
+            values = offsets.astype(float)
+        else:
+            values = array[section].astype(float)
+            if halve:
+                values /= 2
+            if floating:
+                values[~finite[section]] = low
+            values -= low
+        values /= span
+        values *= 255
+        result[section] = np.rint(values, out=values)
+    return result
+
+
+def _tem_pixels(array, miniswhite=False, associated_alpha=False):
+    if array.ndim == 3 and array.shape[2] == 1:
+        array = array[..., 0]
+    if array.ndim == 2 and array.size and array.dtype.kind in 'biuf':
+        if array.dtype == bool:
+            array = array.astype(np.uint8) * 255
+        elif array.dtype != np.uint8:
+            array = _grayscale_u8(array)
+        return 255 - array if miniswhite else array
+    if array.ndim == 3 and array.size and array.dtype == np.uint8:
+        channels = array.shape[2]
+        if channels == 3:
+            return array
+        if channels in (2, 4):
+            pixels = array[..., :-1].astype(np.uint16)
+            alpha = array[..., -1:]
+            if associated_alpha:
+                if miniswhite:
+                    pixels = 255 - pixels
+                else:
+                    np.minimum(pixels + (255 - alpha), 255, out=pixels)
+            else:
+                if miniswhite:
+                    pixels = 255 - pixels
+                pixels = (pixels * alpha + 255 * (255 - alpha.astype(np.uint16)) + 127) // 255
+            return pixels[..., 0].astype(np.uint8) if channels == 2 else pixels.astype(np.uint8)
+    raise ValueError('Use a single-channel grayscale or 8-bit RGB TIFF')
+
+
+def normalize_tem_pil(im_or_arr, miniswhite=False) -> Image.Image:
+    """Use the same display pixels for original previews and annotated TIFFs."""
+    associated_alpha = False
+    if isinstance(im_or_arr, Image.Image):
+        image = im_or_arr
+        if image.mode == 'RGB' or (image.mode == 'L' and not miniswhite):
+            return image
+        associated_alpha = image.mode in ('La', 'RGBa')
+        if image.mode == 'PA':
+            image = image.convert('RGBA')
+        elif image.mode not in ('L', 'LA', 'La', 'RGBA', 'RGBa', 'I', 'F', '1') and not image.mode.startswith('I;16'):
+            return image.convert('RGB')
+        im_or_arr = np.asarray(image)
+    return Image.fromarray(_tem_pixels(np.asarray(im_or_arr), miniswhite, associated_alpha))
+
+
+def load_tem_image(path, *, strict_calibration=True) -> tuple[np.ndarray, float | None, str | None]:
+    """Decode a single TIFF frame to display pixels, with its separate physical calibration."""
     with tifffile.TiffFile(path) as tf:
         if len(tf.pages) != 1:
             raise ValueError('Only single-frame TIFF supported; export the desired frame first')
-        a = tf.pages[0].asarray()
-        scale, source = calibration(tf)
-    if a.dtype != np.uint8 or a.ndim not in (2, 3) or (a.ndim == 3 and a.shape[2] != 3):
-        raise ValueError('Use uint8 grayscale or RGB TIFF; other bit depths require explicit conversion')
+        try:
+            scale, source = calibration(tf)
+        except ValueError:
+            if strict_calibration:
+                raise
+            scale = source = None
+        page = tf.pages[0]
+        photometric = getattr(page, 'photometric', None)
+        if photometric is None and (tag := page.tags.get(262)) is not None:
+            photometric = tag.value
+        miniswhite = photometric == 0
+        try:
+            pixels = page.asarray() if photometric in (None, 0, 1, 2, 3) else None
+        except (ValueError, NotImplementedError):  # Pillow can decode LZW without imagecodecs.
+            pixels = None
+        if pixels is None:
+            with closing(Image.open(path)) as image:
+                # Pillow has already inverted its 1-bit and 8-bit MINISWHITE modes.
+                pixels = np.asarray(normalize_tem_pil(image, miniswhite and
+                                    (image.mode in ('I', 'F') or image.mode.startswith('I;16'))))
+        else:
+            if pixels.ndim == 3 and 'S' in page.axes:
+                pixels = np.moveaxis(pixels, page.axes.index('S'), -1)
+            colormap = page.colormap
+            alpha = page.extrasamples[0] if page.extrasamples else None
+            if colormap is not None:
+                colors = (colormap.T >> 8).astype(np.uint8)
+                pixels = colors[pixels]
+            elif photometric == 3:
+                with closing(Image.open(path)) as image:
+                    pixels = np.asarray(image.convert('RGB'))
+            elif pixels.ndim == 3 and photometric in (0, 1, 2):
+                channels = (3 if photometric == 2 else 1) + (alpha in (1, 2))
+                pixels = pixels[..., :channels]
+            pixels = _tem_pixels(pixels, miniswhite, associated_alpha=alpha == 1)
+    return pixels, scale, source
+
+
+def redraw(path, args, render_only=False):
+    progress(args, 5, 'Reading TEM image')
+    path = Path(path)
+    a, scale, source = load_tem_image(path)
     measured_pixels = None
     progress(args, 15, 'Calibrating original scale bar')
     recognized_text = None
     label_reader = None
+    gray = a if a.ndim == 2 else a.mean(axis=2)
     if scale is None and args.measure_original_bar:
-        gray = a if a.ndim == 2 else a.mean(axis=2)
         region = args.measure_box
         if region is None:
             for y in range(int(a.shape[0]*.85), a.shape[0]-4):
@@ -171,7 +313,6 @@ def redraw(path, args, render_only=False):
         raise ValueError(f'{path.name}: no valid physical calibration; supply --nm-per-pixel or both --original-bar-*')
     im = Image.fromarray(a)
     w, h = im.size
-    gray = a if a.ndim == 2 else a.mean(axis=2)
     # A separate footer is safe to clear automatically only when a flat
     # full-width separator and uniform side margins delimit it.
     roi = args.erase_box
@@ -217,8 +358,9 @@ def redraw(path, args, render_only=False):
             expanded.paste(im, (0, 0))
             im, h = expanded, new_h
             draw = ImageDraw.Draw(im)
-    clean_source = im.copy()
-    choices = [n for n in (10, 20, 50, 100, 200, 500) if n/scale <= w-2*args.margin]
+    inset_roi = getattr(args, 'inset_roi', None)
+    clean_source = im.copy() if inset_roi else None
+    choices = [n for n in (1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000) if n/scale <= w-2*args.margin]
     matched = args.original_bar_nm if getattr(args, 'match_original_bar', False) else None
     if args.bar_nm is None and matched is None and not choices:
         raise ValueError('No automatic nm length fits this image; enter a smaller custom Length (nm)')
@@ -227,7 +369,7 @@ def redraw(path, args, render_only=False):
     if pixels < 1:
         raise ValueError('Bar rounds to less than one pixel')
     font = ImageFont.truetype(args.font, args.font_size) if args.font else ImageFont.load_default(size=args.font_size)
-    label = f'{length:g} nm'
+    label = f'{length / 1000:g} µm' if length >= 1000 else f'{length:g} nm'
     tb = draw.textbbox((0, 0), label, font=font)
     tw, th = tb[2]-tb[0], tb[3]-tb[1]
     bw = max(pixels, tw)
@@ -262,10 +404,10 @@ def redraw(path, args, render_only=False):
             'annotation_box': [left, top, left+bw, top+bh], 'output_size': [w, h],
             'removed_black_footer': removed_footer,
             'pixel_rounding_error': abs(pixels-length/scale)}
-    if getattr(args, 'inset_roi', None):
+    if inset_roi:
         from .tem_inset import compose
         position = None if args.inset_x is None or args.inset_y is None else (args.inset_x, args.inset_y)
-        im, report['inset'] = compose(im, clean_source, scale, args.inset_roi,
+        im, report['inset'] = compose(im, clean_source, scale, inset_roi,
             args.inset_width, position, args.inset_color, args.inset_border,
             not args.inset_no_connector, args.inset_bar_nm,
             args.inset_connector_width, args.inset_connector_color, not args.inset_no_scalebar)
@@ -278,11 +420,14 @@ def redraw(path, args, render_only=False):
         progress(args, 90, 'Overlay composed; preparing preview')
         return im, report
     progress(args, 85, 'Writing image files')
-    result = np.asarray(im)
     if 'tif' in formats:
-        tifffile.imwrite(str(out)+'.tif', result, metadata={'nm_per_pixel': scale}, photometric='minisblack' if result.ndim == 2 else 'rgb')
+        result = np.asarray(im)
+        with atomic_output(f'{out}.tif') as stream:
+            tifffile.imwrite(stream, result, metadata={'nm_per_pixel': scale},
+                             photometric='minisblack' if result.ndim == 2 else 'rgb')
     if 'png' in formats:
-        im.save(str(out)+'.png')
+        with atomic_output(f'{out}.png') as stream:
+            im.save(stream, format='PNG')
     if any(ext in formats for ext in ('pdf', 'svg')):
         progress(args, 90, 'Writing vector PDF / SVG')
         from .distribution_overlay import save_vector
@@ -292,7 +437,7 @@ def redraw(path, args, render_only=False):
 
 
 def distribution_figure(args):
-    with args.csv.open(encoding='utf-8-sig', newline='') as f:
+    with StringIO(decode_text(args.csv.read_bytes()), newline='') as f:
         reader = csv.DictReader(f)
         if args.column not in (reader.fieldnames or []):
             raise ValueError(f'CSV missing {args.column!r}; columns: {reader.fieldnames}')
@@ -311,13 +456,25 @@ def distribution_figure(args):
     mu, sigma = normal_fit(data)
     if sigma == 0:
         raise ValueError('Gaussian fit requires nonzero variation')
-    edges = np.histogram_bin_edges(data, bins=args.bins)
-    if args.bin_width:
-        start = math.floor(data.min()/args.bin_width)*args.bin_width
-        count = max(1, math.ceil((data.max()-start)/args.bin_width))
-        edges = start + np.arange(count+1)*args.bin_width
+    max_bins = 500
+    if args.bin_width is None:
+        edges = np.histogram_bin_edges(data, bins=min(args.bins, max_bins))
+    else:
+        width = float(args.bin_width)
+        if not math.isfinite(width) or width <= 0:
+            raise ValueError('Bin width must be finite and positive')
+        low, high = float(data.min()), float(data.max())
+        start = low - low % width
+        count = (high - start) / width
+        if count > max_bins:
+            edges = np.histogram_bin_edges(data, bins=max_bins)
+        else:
+            edges = start + np.arange(max(1, math.ceil(count)) + 1) * width
+            edges[-1] = max(edges[-1], high)
     n = len(data)
-    fig, ax = plt.subplots(figsize=(6.4, 4.8), constrained_layout=True)
+    fig = Figure(figsize=(6.4, 4.8), constrained_layout=True)
+    FigureCanvasAgg(fig)
+    ax = fig.subplots()
     fig.patch.set_alpha(getattr(args, 'overlay_background_alpha', 1))
     ax.patch.set_alpha(0)
     weights = np.full(n, 100/n) if args.y_mode == 'frequency' else None
@@ -335,22 +492,44 @@ def distribution_figure(args):
             'std_definition': 'population / Gaussian MLE, ddof=0', 'bin_edges': edges.tolist(), 'y_mode': args.y_mode}
 
 
+def validate_figure_pixels(fig, dpi=None):
+    dpi = fig.dpi if dpi is None else dpi
+    width, height = fig.get_size_inches() * dpi
+    if not (math.isfinite(width) and math.isfinite(height) and width >= 1 and height >= 1 and
+            width * height <= MAX_RENDER_PIXELS):
+        raise ValueError(f'Render dimensions must be positive and within {MAX_RENDER_PIXELS:,} total pixels')
+
+
+def figure_to_pil(fig, dpi: float | None = None) -> Image.Image:
+    validate_figure_pixels(fig, dpi)
+    original_canvas, original_dpi = fig.canvas, fig.dpi
+    try:
+        if dpi is not None:
+            fig.set_dpi(dpi)
+        canvas = FigureCanvasAgg(fig)
+        canvas.draw()
+        return Image.frombuffer('RGBA', canvas.get_width_height(), canvas.buffer_rgba(), 'raw', 'RGBA', 0, 1)
+    finally:
+        fig.set_canvas(original_canvas)
+        if fig.dpi != original_dpi:
+            fig.set_dpi(original_dpi)
+
+
 def distribution(args):
     stem = export_stem(args.output_dir, getattr(args, 'distribution_name', None), 'size_distribution', {'.png', '.pdf', '.svg'})
     formats = getattr(args, 'distribution_formats', None)
     formats = export_formats(formats if formats is not None else ['png']+(['pdf'] if args.pdf else []), ['png', 'pdf', 'svg'])
     fig, report = distribution_figure(args)
-    try:
-        for extension in formats:
-            fig.savefig(str(stem)+'.'+extension, dpi=args.dpi)
-    finally:
-        plt.close(fig)
+    validate_figure_pixels(fig, args.dpi)
+    for extension in formats:
+        with atomic_output(f'{stem}.{extension}') as stream:
+            fig.savefig(stream, format=extension, dpi=args.dpi)
     return dict(report, output_stem=str(stem), output_files=[str(stem)+'.'+ext for ext in formats])
 
 
 def create_parser():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.ArgumentDefaultsHelpFormatter)
-    p.add_argument('--tiff', type=Path, nargs='+', help='Single-frame uint8 TIFF files')
+    p.add_argument('--tiff', type=Path, nargs='+', help='Single-frame grayscale or 8-bit RGB TIFF files')
     p.add_argument('--csv', type=Path)
     p.add_argument('--column', default='diameter_nm', help='Diameter column, values in nm')
     p.add_argument('--output-dir', type=Path, default=Path('outputs'))
@@ -378,7 +557,7 @@ def create_parser():
     p.add_argument('--measure-original-bar', action='store_true', help='Measure original bar per image and read its nm/um text with OS OCR when --original-bar-nm is omitted')
     p.add_argument('--measure-box', type=rectangle, help='Original bar-only search rectangle; otherwise detect separate footer')
     p.add_argument('--image-config', type=Path, help='JSON mapping image filename to per-image option overrides (underscore keys)')
-    p.add_argument('--bar-nm', type=positive, help='Explicit new length; otherwise select 10/20/50/100/200/500 nm')
+    p.add_argument('--bar-nm', type=positive, help='Explicit new length; otherwise select a readable length from 1 to 5000 nm')
     p.add_argument('--match-original-bar', action='store_true', help='Default the new nm length to the detected or supplied original label')
     p.add_argument('--target-width', type=positive, default=250)
     corners = ['bottom-right', 'bottom-left', 'top-right', 'top-left']

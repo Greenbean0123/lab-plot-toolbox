@@ -1,4 +1,5 @@
 """Cache parsed reference data without changing the original input files."""
+from copy import deepcopy
 from pathlib import Path
 from functools import lru_cache
 import hashlib
@@ -8,26 +9,48 @@ import sys
 import tempfile
 import numpy as np
 
+from ..paths import file_digest, write_json_atomic
+
 
 def cache_directory():
+    if override := os.environ.get('LABSTUDIO_DATA_DIR'):
+        return Path(override) / 'cache' / 'references-v1'
     if sys.platform == 'darwin':
         return Path.home() / 'Library' / 'Caches' / 'XRD Plotter' / 'references-v1'
     return Path(os.environ.get('LOCALAPPDATA', tempfile.gettempdir())) / 'XRD Plotter' / 'references-v1'
 
 
 def load_card(path, wavelength, upper_angle, parser):
-    path = Path(path).resolve()
-    stat = path.stat()
-    # Copy the top-level dictionary: GUI labels and colors must not modify the cache.
-    return dict(_load(str(path), stat.st_mtime_ns, stat.st_size, wavelength, upper_angle, parser))
+    path = Path(os.path.realpath(path))
+    if path.suffix.lower() == '.cif':
+        wavelength = round(float(wavelength), 6)
+        upper_angle = min(179.0, max(100.0, float(upper_angle)))
+    else:
+        wavelength = upper_angle = None
+    data = _load(str(path), file_digest(path), wavelength, upper_angle, parser)
+    return dict(deepcopy({key: value for key, value in data.items() if key != 'peaks'}), peaks=data['peaks'].view())
 
 
 @lru_cache(maxsize=64)
-def _load(path, mtime_ns, size, wavelength, upper_angle, parser):
+def _load(path, digest, wavelength, upper_angle, parser):
     source = Path(path)
-    if source.suffix.lower() != '.pdf':
-        return parser(source, wavelength, upper_angle)
-    key = hashlib.sha256(b'xrd-pdf-v1\0' + source.name.encode() + source.read_bytes()).hexdigest()
+    if source.suffix.lower() == '.pdf':
+        row = _load_pdf(source, digest, parser)
+    else:
+        row = _parse_version(source, digest, parser, wavelength, upper_angle)
+    row['peaks'].setflags(write=False)
+    return row
+
+
+def _parse_version(source, digest, parser, wavelength, upper_angle):
+    row = parser(source, wavelength, upper_angle)
+    if file_digest(source) != digest:
+        raise OSError(f'{source.name}: reference changed while reading')
+    return row
+
+
+def _load_pdf(source, digest, parser):
+    key = hashlib.sha256(b'xrd-pdf-v2\0' + source.name.encode() + digest).hexdigest()
     cached = cache_directory() / f'{key}.json'
     try:
         row = json.loads(cached.read_text(encoding='utf-8'))
@@ -38,19 +61,9 @@ def _load(path, mtime_ns, size, wavelength, upper_angle, parser):
         return row
     except (OSError, ValueError, KeyError, TypeError):
         pass
-    row = parser(source, wavelength, upper_angle)
-    temporary = None
+    row = _parse_version(source, digest, parser, None, None)
     try:
-        cached.parent.mkdir(parents=True, exist_ok=True)
-        payload = dict(row, peaks=row['peaks'].tolist())
-        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=cached.parent,
-                                         suffix='.tmp', delete=False) as stream:
-            temporary = Path(stream.name)
-            json.dump(payload, stream, ensure_ascii=False)
-        os.replace(temporary, cached)
+        write_json_atomic(cached, dict(row, peaks=row['peaks'].tolist()))
     except OSError:
         pass  # Read-only/full cache storage must not prevent plotting.
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
     return row

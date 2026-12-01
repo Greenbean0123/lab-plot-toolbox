@@ -19,6 +19,19 @@ def T(text):
     return text
 
 
+EN_SHORT = {
+    '定标': 'Ref.',
+    '断轴': 'Break',
+    '积分': 'Integral',
+}
+
+
+def T_short(text):
+    if _language == 'en':
+        return EN_SHORT.get(text, EN.get(text, text))
+    return text
+
+
 def app_name():
     return T('科研绘图工具箱')
 
@@ -31,7 +44,6 @@ EN = {
     '吸收光谱 · 归一化': 'Spectra · Normalize',
     '就绪': 'Ready',
     'Ctrl+O 打开 · Ctrl+S 导出 · F5 刷新预览': 'Ctrl+O Open · Ctrl+S Export · F5 Refresh',
-    '⌘O 打开 · ⌘S 导出 · F5 刷新预览': '⌘O Open · ⌘S Export · F5 Refresh',
     '⌘O 打开 · ⌘S 导出 · ⌘R 刷新预览': '⌘O Open · ⌘S Export · ⌘R Refresh',
     '文件': 'File',
     '编辑': 'Edit',
@@ -43,6 +55,9 @@ EN = {
     '重做': 'Redo',
     '剪切': 'Cut',
     '复制': 'Copy',
+    '复制图片': 'Copy image',
+    '复制图片失败': 'Could not copy image',
+    '图片已复制到剪贴板': 'Image copied to the clipboard',
     '粘贴': 'Paste',
     '全选': 'Select All',
     '切换侧边栏': 'Toggle Sidebar',
@@ -56,10 +71,6 @@ EN = {
     '退出确认': 'Quit',
     '当前有打开的数据或未导出的修改，确定要退出吗？': 'You have open data or unsaved changes. Quit anyway?',
     '输入数值无效，请检查红框字段': 'Invalid number — check the highlighted field',
-    '切换语言会重新载入界面，当前打开的文件和未保存的设置将被清空。继续吗？':
-        'Switching the language reloads the interface. Open files and unsaved settings will be cleared. Continue?',
-    '切换到深色': 'Dark mode',
-    '切换到浅色': 'Light mode',
     '发生错误：\n{error}': 'Something went wrong:\n{error}',
     '工具': 'TOOLS',
     '设置': 'Settings',
@@ -69,14 +80,11 @@ EN = {
     '深色': 'Dark',
     '界面大小': 'UI size',
     '语言': 'Language',
-    '切换语言会重新载入界面。': 'Switching the language reloads the interface.',
     '切换语言会重新载入界面，已打开的数据和设置会自动保留。': 'Switching the language reloads the interface while keeping open data and settings.',
     '数据存储': 'Data storage',
     '偏好设置和启动数据保存在这里，不会写入程序文件夹。': 'Preferences and startup data are kept here, never inside the program folder.',
     '关于': 'About',
     '版本 {version}': 'version {version}',
-    '整合 TEM Graph tool、XRD Plotter 和 UV-Vis Plotter（Greenbean0123），MIT 许可证。':
-        'Combines TEM Graph tool, XRD Plotter and UV-Vis Plotter by Greenbean0123. MIT License.',
     '整合 XRD、TEM、UV-Vis 与 NMR 四合一科研制图工具（Greenbean0123），MIT 许可证。':
         'Combines XRD, TEM, UV-Vis and NMR plotting tools by Greenbean0123. MIT License.',
     '完成': 'Done',
@@ -150,8 +158,8 @@ EN = {
     '待校准': 'Pending',
     '正在批量导出 ({done}/{total})：{name}…': 'Batch exporting ({done}/{total}): {name}…',
     '批量导出已取消（已完成 {done}/{total}）': 'Batch export cancelled ({done}/{total} completed)',
-    '拖动调整位置 · 拖动右下角手柄缩放': 'Drag to move · drag the bottom-right handle to resize',
-    '拖动调整标尺位置': 'Drag to move scale bar',
+    '正在取消批量导出…': 'Cancelling batch export…',
+    '上一轮批量导出正在结束，请稍候…': 'Previous batch export is still finishing, please wait…',
     '导出 TEM 图': 'Export TEM image',
     '导出粒径分布图': 'Export size distribution',
     '留空则使用原文件名；填写前缀会生成 前缀_001、前缀_002 …':
@@ -436,9 +444,6 @@ EN = {
     '下移': 'Down',
     '全部显示': 'Show all',
     '全部隐藏': 'Hide all',
-    '拖动行可调整顺序；点击「显示」列切换显隐，隐藏的图层不会导出；双击名称可重命名。样品图谱 CSV 需含 2theta、Yobs、Bkg 列，按 (obs − bkg) / max 归一化。':
-        'Drag rows to reorder. Click the Show column to hide a layer (hidden layers are not exported); double-click a name '
-        'to rename it. Pattern CSVs need 2theta, Yobs and Bkg columns and are normalized as (obs − bkg) / max.',
     '坐标范围': 'Axis range',
     '2θ 范围 (°)': '2θ range (°)',
     '堆叠间距': 'Spacing',
@@ -523,7 +528,6 @@ EN = {
         'They load when the XRD tool first opens.',
     '加载示例数据（合成数据）': 'Load sample data (synthetic)',
     '添加样品图谱或标准卡片后在此预览': 'Add patterns or reference cards to preview them here',
-    'XRD 图谱 CSV': 'XRD pattern CSV',
     '标准卡片': 'Reference cards',
     '正在读取文件…': 'Reading files…',
     '部分文件无法读取': 'Some files could not be read',
@@ -543,7 +547,6 @@ EN = {
     '清空图层': 'Clear layers',
     '确定清空当前所有图层吗？': 'Remove all layers from the current list?',
     '选中图层样式': 'Selected layer',
-    '在列表中选择图层以修改颜色、名称或标签位置': 'Select a layer above to edit its color, name, or label position',
     '参考卡片固定为黑色': 'Reference cards are always black',
     '显示 / 隐藏': 'Show / Hide',
     'XRD 图谱 (CSV / TXT / DAT / XY)': 'XRD patterns (CSV / TXT / DAT / XY)',
@@ -733,4 +736,27 @@ EN = {
     '找到 {n} 个峰': 'Found {n} peaks',
     '找到 {n} 个积分区间': 'Found {n} integration ranges',
     '{n} 个含溶剂峰（⚠）': '{n} contain a solvent signal (⚠)',
+    '保存失败': 'Save failed',
+    '配置文件格式无效': 'Invalid settings file format',
+    '应用样式到全部': 'Apply style to all',
+    '已将当前样式应用到 {n} 张图片。': 'Applied the current style to {n} images.',
+    '至少需要两个粒径值。': 'At least two diameters are required.',
+    '高斯拟合要求粒径值有变化。': 'Gaussian fitting requires variation in the diameters.',
+    '分箱宽度必须是有限的正数。': 'Bin width must be a finite positive number.',
+    '输出文件不能与输入文件相同。': 'Output must differ from the input file.',
+    'CSV 中找不到所选列 {column}。': 'The selected column {column} is missing from the CSV.',
+    '配置文件字段 {field} 无效。': 'Invalid settings field {field}.',
+    '参数 {name} 必须是有效的数字。': '{name} must be a valid number.',
+    '参数 {name} 必须大于零。': '{name} must be positive.',
+    '参数 {name} 不能为负数。': '{name} must be non-negative.',
+    'DPI 必须是正整数。': 'DPI must be a positive whole number.',
+    '2θ 范围的最小值必须小于最大值。': 'The 2θ minimum must be below its maximum.',
+    '堆叠间距必须至少为 1.05。': 'Stack spacing must be at least 1.05.',
+    '坐标范围必须是有限的数字。': 'Axis limits must be finite numbers.',
+    '归一化区间的最小值和最大值必须有限，且最小值小于最大值。':
+        'Normalization range must have a finite minimum below its maximum.',
+    '归一化区间内没有数据点。': 'No data points inside the normalization range.',
+    '归一化要求最大吸光度大于零。': 'Normalization requires a positive maximum absorbance.',
+    '分辨率 (DPI) 必须为正数。': 'Resolution (DPI) must be a positive number.',
+    '断轴区域覆盖了整个分段，已保留原分段': 'The break covers the entire segment; kept the original segment',
 }

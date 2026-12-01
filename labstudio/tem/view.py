@@ -1,27 +1,98 @@
 """TEM images: recalibrate and redraw scale bars, add an inset, plot particle-size distributions."""
 import csv
 import json
+import math
+import os
 import sys
 import tempfile
+import threading
 import tkinter as tk
 from collections import Counter
+from inspect import signature
+from io import StringIO
 from pathlib import Path
 from tkinter import ttk, filedialog, messagebox
 
 import numpy as np
 import tifffile
+from matplotlib.backends.backend_agg import FigureCanvasAgg
 from PIL import Image, ImageTk
 
 from . import tem_scalebar_distribution as core
 from .export_dialog import ExportDialog
+from ..async_tasks import CancelToken
+from ..paths import decode_text, write_json_atomic
 from ..widgets import (ToolLayout, Segmented, PreviewSwitch, Form, EmptyState, section, hint, button_row,
-                       mark_valid, enable_tree_reorder)
+                       mark_valid, enable_tree_reorder, copy_plot_image)
 from ..i18n import T
 
 YES_NO = [('Yes', '是'), ('No', '否')]
 CORNERS = [('bottom-right', '右下'), ('bottom-left', '左下'), ('top-right', '右上'), ('top-left', '左上')]
 WHITE_BLACK = [('white', '白色'), ('black', '黑色')]
 DIST_KEYS = ('column', 'bins', 'bin_width', 'y_mode', 'dpi')
+STYLE_KEYS = ('color', 'thickness', 'font_size', 'gap', 'margin', 'corner', 'label_position',
+              'overlay_enabled', 'overlay_width', 'overlay_background', 'overlay_bar_color', 'overlay_curve_color',
+              'overlay_bar_alpha', 'overlay_curve_alpha', 'overlay_background_alpha', 'overlay_label_size',
+              'overlay_tick_size', 'overlay_stats_size')
+TEM_ERRORS = {
+    'At least two diameters required': '至少需要两个粒径值。',
+    'Gaussian fit requires nonzero variation': '高斯拟合要求粒径值有变化。',
+    'Bin width must be finite and positive': '分箱宽度必须是有限的正数。',
+    'Output must differ from input': '输出文件不能与输入文件相同。',
+}
+
+
+def _to_display_rgb(image: Image.Image) -> Image.Image:
+    """Show the same grayscale polarity and palette as the TEM renderer."""
+    if image.mode == 'RGB':
+        image.load()
+        return image
+    high_depth = image.mode.startswith('I;16') or image.mode in ('I', 'F')
+    miniswhite = high_depth and getattr(image, 'tag_v2', {}).get(262) == 0
+    normalize = getattr(core, 'normalize_tem_pil', None)
+    if normalize is not None and 'miniswhite' in signature(normalize).parameters:
+        return normalize(image, miniswhite=miniswhite).convert('RGB')
+    if not high_depth:
+        # Pillow has already inverted 1/8-bit MINISWHITE TIFFs and expands P using the palette.
+        if image.mode in ('RGBA', 'LA', 'RGBa', 'La', 'PA'):
+            rgba = image.convert('RGBA')
+            return Image.alpha_composite(Image.new('RGBA', rgba.size, 'white'), rgba).convert('RGB')
+        return image.convert('RGB')
+    values = np.array(image, dtype=np.float64)
+    finite = np.isfinite(values)
+    lo = values.min(where=finite, initial=np.inf)
+    hi = values.max(where=finite, initial=-np.inf)
+    if hi <= lo:
+        data = np.where(finite, 128 if hi > 0 else 0, 0).astype(np.uint8)
+    else:
+        if not math.isfinite(hi - lo):
+            values /= 2
+            lo, hi = lo / 2, hi / 2
+        values[~finite] = lo
+        values -= lo
+        values /= hi - lo
+        data = np.rint(values * 255).astype(np.uint8)
+    if miniswhite:
+        data = 255 - data
+    return Image.fromarray(data).convert('RGB')
+
+
+def _load_original(path):
+    load = getattr(core, 'load_tem_image', None)
+    if load is not None and 'strict_calibration' in signature(load).parameters:
+        pixels, _, _ = load(path, strict_calibration=False)
+        return Image.fromarray(pixels).convert('RGB')
+    with Image.open(path) as image:
+        return _to_display_rgb(image)
+
+
+def _csv_columns(path):
+    with StringIO(decode_text(path.read_bytes()), newline='') as stream:
+        fields = csv.DictReader(stream, strict=True).fieldnames or []
+    columns = [field for field in fields if field.strip()]
+    if not columns:
+        raise ValueError(T('CSV 中没有带名称的列'))
+    return columns
 
 
 class _TreeListboxAdapter:
@@ -40,24 +111,35 @@ class _TreeListboxAdapter:
             return
         if first == 0 and last in ('end', tk.END):
             self._tree.delete(*children)
+            self._view._iid_to_path.clear()
             return
         idx = len(children) - 1 if first in ('end', tk.END) else int(first)
         if last is None:
             if 0 <= idx < len(children):
-                self._tree.delete(children[idx])
+                iid = children[idx]
+                self._tree.delete(iid)
+                self._view._iid_to_path.pop(iid, None)
         else:
             end_idx = len(children) - 1 if last in ('end', tk.END) else int(last)
             for item in children[idx:end_idx + 1]:
                 self._tree.delete(item)
+                self._view._iid_to_path.pop(item, None)
 
-    def insert(self, index, text):
-        pos = 'end' if index in ('end', tk.END) else int(index)
-        iid = f'f{len(self._tree.get_children())}_{id(text)}'
-        # Match path in view.files if already appended
+    def insert(self, index, text, path=None):
         children = self._tree.get_children()
+        pos = 'end' if index in ('end', tk.END) else int(index)
         file_idx = len(children) if pos == 'end' else pos
-        status = self._view._status_for_index(file_idx)
+        if path is None and 0 <= file_idx < len(self._view.files):
+            path = self._view.files[file_idx]
+        self._view._next_iid += 1
+        iid = f'item_{self._view._next_iid}'
+        if path is not None:
+            self._view._iid_to_path[iid] = Path(path)
+            status = self._view._status_for_path(Path(path))
+        else:
+            status = self._view._status_for_index(file_idx)
         self._tree.insert('', pos, iid=iid, values=(text, status))
+        return iid
 
     def get(self, first, last=None):
         names = tuple(self._tree.item(iid, 'values')[0] for iid in self._tree.get_children())
@@ -95,8 +177,13 @@ class TEMView(ttk.Frame):
     def __init__(self, parent, app):
         super().__init__(parent)
         self.app, self.theme = app, app.theme
+        if not hasattr(app, '_tem_output_condition'):
+            app._active_tem_outputs = set()
+            app._tem_output_condition = threading.Condition(threading.Lock())
         self.temp = tempfile.TemporaryDirectory(prefix='labstudio_tem_')
         self.files, self.settings, self.vars = [], {}, {}
+        self._next_iid = 0
+        self._iid_to_path: dict[str, Path] = {}
         self.field_widgets = {}
         self.current = None
         self.loading = False
@@ -115,18 +202,24 @@ class TEMView(ttk.Frame):
         self.image_item = None
         self.viewport_context = None
         self.display_source = None
+        self._distribution_preview_dpi = None
         self._batch_token = None
+        self._batch_active = False
+        self._batch_wait_job = None
+        self._cancel_batch_action = None
         self._progress_hide_job = None
         self.vars['match_original'] = tk.StringVar(self, value='true')
         layout = ToolLayout(self, self.theme, T('TEM 标尺与粒径分布'), T('重新校准并绘制清晰标尺，添加局部放大图，绘制粒径直方图与高斯拟合'))
-        layout.action(T('批量导出…'), self.export_all)
+        self.batch_export_btn = layout.action(T('批量导出…'), self.export_all)
         layout.action(T('导出粒径分布…'), self.export_distribution)
         layout.action(T('导出 TEM 图…'), self.export_tem, accent=True)
+        layout.action(T('复制图片'), self.copy_image)
         self.pages = Segmented(layout.controls, self.theme)
         self.pages.pack(fill='both', expand=True)
         self.build_data(self.pages.add(T('数据校准')))
         self.build_bar(self.pages.add(T('新标尺')))
         self.build_size(self.pages.add(T('粒径分布')))
+        self._dist_defaults = {key: self.vars[key].get() for key in DIST_KEYS}
         self.build_inset(self.pages.add(T('局部放大')))
         self.build_preview(layout.preview)
         self.theme.subscribe(self.paint)
@@ -139,18 +232,26 @@ class TEMView(ttk.Frame):
         var.trace_add('write', lambda *_: self.changed(key))
         return var
 
+    def _status_for_path(self, path):
+        st = self.settings.get(str(path), {})
+        if str(st.get('nm_per_pixel', '')).strip():
+            return T('已校准')
+        return T('待校准')
+
     def _status_for_index(self, idx):
         if 0 <= idx < len(self.files):
-            st = self.settings.get(str(self.files[idx]), {})
-            if str(st.get('nm_per_pixel', '')).strip():
-                return T('已校准')
+            return self._status_for_path(self.files[idx])
         return T('待校准')
 
     def _sync_tree_statuses(self):
         children = self.file_tree.get_children()
         for idx, iid in enumerate(children):
-            if idx < len(self.files):
-                self.file_tree.item(iid, values=(self.files[idx].name, self._status_for_index(idx)))
+            path = self._iid_to_path.get(iid)
+            if path is None and idx < len(self.files):
+                path = self.files[idx]
+                self._iid_to_path[iid] = path
+            if path is not None:
+                self.file_tree.item(iid, values=(path.name, self._status_for_path(path)))
 
     def build_data(self, page):
         body = section(page, T('图片'), first=True)
@@ -214,6 +315,7 @@ class TEMView(ttk.Frame):
         self.field_widgets['bar_y'] = form.entry(T('自定义 Y (px)'), self.v('bar_y'))
         ttk.Button(body, text=T('恢复角落预设位置'), width=0, command=self.reset_position).pack(fill='x', pady=(8, 0))
         hint(body, T('也可以直接在右侧预览中拖动标尺。'))
+        ttk.Button(body, text=T('应用样式到全部'), width=0, command=self.apply_style_to_all).pack(fill='x', pady=(8, 0))
 
     def build_size(self, page):
         body = section(page, T('直径数据'), first=True)
@@ -428,6 +530,18 @@ class TEMView(ttk.Frame):
             self.settings[str(self.current)] = self.image_state()
             self._sync_tree_statuses()
 
+    def apply_style_to_all(self):
+        if self.current is None:
+            self.say(T('请先添加 TIFF 图片'), 'error')
+            return
+        self.store()
+        source = self.settings[str(self.current)]
+        style = {key: source[key] for key in STYLE_KEYS}
+        for path in self.files:
+            if path != self.current:
+                self.settings[str(path)].update(style)
+        self.say(T('已将当前样式应用到 {n} 张图片。').format(n=len(self.files)), 'ok')
+
     def changed(self, key=None, *_):
         if self.loading:
             return
@@ -486,17 +600,15 @@ class TEMView(ttk.Frame):
         return True
 
     def _on_files_reordered(self, new_iids):
-        names_map = {iid: self.file_tree.item(iid, 'values')[0] for iid in new_iids}
-        by_name = {}
-        for p in self.files:
-            by_name.setdefault(p.name, []).append(p)
-        reordered = []
-        for iid in new_iids:
-            bucket = by_name.get(names_map[iid], [])
-            if bucket:
-                reordered.append(bucket.pop(0))
+        reordered = [self._iid_to_path[iid] for iid in new_iids if iid in self._iid_to_path]
         if len(reordered) == len(self.files):
+            prev_current = self.current
             self.files = reordered
+            if prev_current is not None:
+                target_iid = next((iid for iid in new_iids if self._iid_to_path.get(iid) == prev_current), None)
+                if target_iid is not None and self.file_tree.exists(target_iid):
+                    self.file_tree.selection_set(target_iid)
+                    self.file_tree.see(target_iid)
             self._sync_tree_statuses()
 
     def load_files(self, names):
@@ -505,20 +617,28 @@ class TEMView(ttk.Frame):
             if path not in self.files:
                 self.files.append(path)
                 self.settings.setdefault(str(path), self.default_image_settings())
-                self.listbox.insert('end', path.name)
+                self.listbox.insert('end', path.name, path=path)
         if names:
             self.listbox.selection_clear(0, 'end')
             self.listbox.selection_set(len(self.files) - 1)
             self.select_file()
 
     def select_file(self, event=None):
-        indices = self.listbox.curselection()
-        if not indices:
+        if event is not None and getattr(self.file_tree, '_reorder_dragged', False):
             return
-        if event is not None and self.current == self.files[indices[0]] and self.report is not None:
+        sel_iids = self.file_tree.selection()
+        if not sel_iids:
+            return
+        chosen = self._iid_to_path.get(sel_iids[0])
+        if chosen is None:
+            indices = self.listbox.curselection()
+            if not indices or indices[0] >= len(self.files):
+                return
+            chosen = self.files[indices[0]]
+        if event is not None and self.current == chosen and self.report is not None:
             return
         self.store()
-        self.current = self.files[indices[0]]
+        self.current = chosen
         self.loading = True
         for key, value in dict(self.default_image_settings(), **self.settings.get(str(self.current), {})).items():
             if key in self.vars:
@@ -628,40 +748,87 @@ class TEMView(ttk.Frame):
             if state is None:
                 mark_valid(self.field_widgets.get('erase_box'), False)
             raise
-        try:
-            a.inset_roi = core.rectangle(s['inset_roi']) if s.get('inset_enabled') == 'Yes' and s.get('inset_roi', '').strip() else None
-        except Exception:
-            if state is None:
-                mark_valid(self.field_widgets.get('inset_roi'), False)
-            raise
-        a.inset_width = int(s.get('inset_width', '500'))
-        a.inset_x = int(s['inset_x']) if s.get('inset_x', '').strip() else None
-        a.inset_y = int(s['inset_y']) if s.get('inset_y', '').strip() else None
-        a.inset_color = s.get('inset_color', 'white')
-        a.inset_border = int(s.get('inset_border', '4'))
-        a.inset_no_connector = s.get('inset_connector', 'Yes') == 'No'
-        a.inset_connector_width = int(s.get('inset_connector_width', '4'))
-        a.inset_connector_color = s.get('inset_connector_color', 'white')
-        a.inset_bar_nm = core.positive(s['inset_bar_nm']) if s.get('inset_bar_nm', '').strip() else None
-        a.inset_no_scalebar = s.get('inset_show_scalebar', 'Yes') == 'No'
+        inset_on = s.get('inset_enabled') == 'Yes'
+        if inset_on:
+            try:
+                a.inset_roi = core.rectangle(s['inset_roi']) if s.get('inset_roi', '').strip() else None
+            except Exception:
+                if state is None:
+                    mark_valid(self.field_widgets.get('inset_roi'), False)
+                raise
+            for key, min_val in (('inset_width', 1), ('inset_border', 0), ('inset_connector_width', 0)):
+                try:
+                    val = int(s.get(key, ''))
+                    if val < min_val:
+                        raise ValueError(f'{key} is too small')
+                    setattr(a, key, val)
+                except Exception:
+                    if state is None:
+                        mark_valid(self.field_widgets.get(key), False)
+                    raise
+            for key in ('inset_x', 'inset_y'):
+                try:
+                    setattr(a, key, int(s[key]) if s.get(key, '').strip() else None)
+                except Exception:
+                    if state is None:
+                        mark_valid(self.field_widgets.get(key), False)
+                    raise
+            a.inset_color = s.get('inset_color', 'white')
+            a.inset_no_connector = s.get('inset_connector', 'Yes') == 'No'
+            a.inset_connector_color = s.get('inset_connector_color', 'white')
+            try:
+                a.inset_bar_nm = core.positive(s['inset_bar_nm']) if s.get('inset_bar_nm', '').strip() else None
+            except Exception:
+                if state is None:
+                    mark_valid(self.field_widgets.get('inset_bar_nm'), False)
+                raise
+            a.inset_no_scalebar = s.get('inset_show_scalebar', 'Yes') == 'No'
+        else:
+            a.inset_roi = None
+            a.inset_width = 500
+            a.inset_x = a.inset_y = None
+            a.inset_color = 'white'
+            a.inset_border = 4
+            a.inset_no_connector = False
+            a.inset_connector_width = 4
+            a.inset_connector_color = 'white'
+            a.inset_bar_nm = None
+            a.inset_no_scalebar = False
+
         a.overlay_distribution = s.get('overlay_enabled', 'No') == 'Yes'
-        a.overlay_width = int(s.get('overlay_width', '800'))
-        a.overlay_x = int(s['overlay_x']) if s.get('overlay_x', '').strip() else None
-        a.overlay_y = int(s['overlay_y']) if s.get('overlay_y', '').strip() else None
-        a.overlay_background = s.get('overlay_background', 'plot only')
-        self.chart_style(a, s)
         if a.overlay_distribution:
+            try:
+                a.overlay_width = int(s.get('overlay_width', '800'))
+                if a.overlay_width < 1:
+                    raise ValueError('overlay_width must be positive')
+            except Exception:
+                if state is None:
+                    mark_valid(self.field_widgets.get('overlay_width'), False)
+                raise
+            for key in ('overlay_x', 'overlay_y'):
+                try:
+                    setattr(a, key, int(s[key]) if s.get(key, '').strip() else None)
+                except Exception:
+                    if state is None:
+                        mark_valid(self.field_widgets.get(key), False)
+                    raise
+            a.overlay_background = s.get('overlay_background', 'plot only')
+            self.chart_style(a, s, widgets=self.field_widgets if state is None else None)
             if with_ui_progress:
                 a.progress = self.update_overlay_progress
-            dist = self.dist_args(out or self.temp.name)
+            dist = self.dist_args(out or self.temp.name, preview=True)
             for key in ('csv', 'column', 'bins', 'bin_width', 'y_mode'):
                 setattr(a, key, getattr(dist, key))
+        else:
+            a.overlay_width = 800
+            a.overlay_x = a.overlay_y = None
+            a.overlay_background = 'plot only'
         a.output_dir = Path(out or self.temp.name)
         a.protected_inputs = list(self.files)
         a.output_dir.mkdir(parents=True, exist_ok=True)
         return a
 
-    def dist_args(self, out):
+    def dist_args(self, out, *, preview=False):
         if not self.csv_path:
             raise ValueError(T('请先打开直径 CSV'))
         a = core.create_parser().parse_args([])
@@ -669,29 +836,39 @@ class TEMView(ttk.Frame):
         a.column = self.vars['column'].get()
         try:
             a.bins = int(self.vars['bins'].get())
-        except ValueError:
+        except ValueError as exc:
             mark_valid(self.field_widgets.get('bins'), False)
-            raise
-        a.bin_width = core.positive(self.vars['bin_width'].get()) if self.vars['bin_width'].get().strip() else None
-        a.y_mode = self.vars['y_mode'].get()
+            raise ValueError(T('分箱数需为正数，DPI 至少 300')) from exc
         try:
-            a.dpi = int(self.vars['dpi'].get())
-        except ValueError:
-            mark_valid(self.field_widgets.get('dpi'), False)
-            raise
+            a.bin_width = core.positive(self.vars['bin_width'].get()) if self.vars['bin_width'].get().strip() else None
+            mark_valid(self.field_widgets.get('bin_width'), True)
+        except ValueError as exc:
+            mark_valid(self.field_widgets.get('bin_width'), False)
+            raise ValueError(T('分箱宽度必须是有限的正数。')) from exc
+        a.y_mode = self.vars['y_mode'].get()
+        if not preview:
+            try:
+                a.dpi = int(self.vars['dpi'].get())
+            except ValueError as exc:
+                mark_valid(self.field_widgets.get('dpi'), False)
+                raise ValueError(T('DPI 必须是正整数。')) from exc
         a.pdf = self.pdf.get()
         a.output_dir = Path(out)
-        self.chart_style(a, self.image_state())
+        if self.vars['overlay_enabled'].get() == 'Yes':
+            self.chart_style(a, self.image_state(), widgets=self.field_widgets)
+        else:
+            self.chart_style(a, self.default_image_settings())
         if a.bins < 1 or a.dpi < 300:
             mark_valid(self.field_widgets.get('bins'), a.bins >= 1)
             mark_valid(self.field_widgets.get('dpi'), a.dpi >= 300)
             raise ValueError(T('分箱数需为正数，DPI 至少 300'))
         mark_valid(self.field_widgets.get('bins'), True)
-        mark_valid(self.field_widgets.get('dpi'), True)
+        if not preview:
+            mark_valid(self.field_widgets.get('dpi'), True)
         return a
 
     @staticmethod
-    def chart_style(args, state):
+    def chart_style(args, state, widgets=None):
         from matplotlib.colors import is_color_like
         for key, default in (('overlay_bar_color', '#ff5555'), ('overlay_curve_color', '#203bff')):
             value = state.get(key, default)
@@ -699,22 +876,33 @@ class TEMView(ttk.Frame):
                 raise ValueError(T('直方图 / 曲线颜色无效'))
             setattr(args, key, value)
         for key in ('overlay_label_size', 'overlay_tick_size', 'overlay_stats_size'):
-            value = float(state.get(key, '10'))
-            if not 0 < value <= 100:
+            try:
+                value = float(state.get(key, '10'))
+                if not (math.isfinite(value) and 0 < value <= 100):
+                    raise ValueError(T('叠加图字号需在 0–100 pt 之间'))
+            except ValueError:
+                if widgets is not None:
+                    mark_valid(widgets.get(key), False)
                 raise ValueError(T('叠加图字号需在 0–100 pt 之间'))
             setattr(args, key, value)
         for key, default in (('overlay_bar_alpha', '.65'), ('overlay_curve_alpha', '1'), ('overlay_background_alpha', '1')):
-            value = float(state.get(key, default))
-            if not 0 <= value <= 1:
+            try:
+                value = float(state.get(key, default))
+                if not (math.isfinite(value) and 0 <= value <= 1):
+                    raise ValueError(T('不透明度需在 0–1 之间'))
+            except ValueError:
+                if widgets is not None:
+                    mark_valid(widgets.get(key), False)
                 raise ValueError(T('不透明度需在 0–1 之间'))
             setattr(args, key, value)
 
     def fail(self, e, quiet=False):
         if 0 < self.overlay_progress.get() < 100:
             self.overlay_progress_text.set(T('叠加图已停止'))
-        self.say(str(e), 'error')
+        message = T(TEM_ERRORS.get(str(e), str(e)))
+        self.say(message, 'error')
         if not quiet:
-            messagebox.showerror(T('请检查设置'), str(e))
+            messagebox.showerror(T('请检查设置'), message)
 
     # ---------- previews ----------
     def switch_view(self, view):
@@ -779,20 +967,32 @@ class TEMView(ttk.Frame):
     def show_original(self):
         if not self.current:
             return
+        self.preview_image = _load_original(self.current)
         self.view = 'original'
-        with Image.open(self.current) as im:
-            self.preview_image = im.copy()
         self.info.set(T('原图 · 可在「数据校准」页用两点测量原标尺，或框选擦除区域。'))
         self.draw_preview()
 
+    def _viewport_dpi(self, size=(6.4, 4.8)):
+        width, height = self.canvas.winfo_width(), self.canvas.winfo_height()
+        if width <= 24 or height <= 24:
+            return 96
+        return max(72, min(144, int(min((width - 24) / size[0], (height - 24) / size[1]))))
+
     def refresh_distribution(self, quiet=False):
         try:
-            args = self.dist_args(self.temp.name)
-            args.pdf = False
-            args.distribution_formats = ['png']
-            r = core.distribution(args)
-            with Image.open(Path(self.temp.name) / 'size_distribution.png') as im:
-                self.preview_image = im.copy()
+            args = self.dist_args(self.temp.name, preview=True)
+            fig, r = core.distribution_figure(args)
+            size = tuple(fig.get_size_inches())
+            dpi = self._viewport_dpi(size)
+            fig.set_dpi(dpi)
+            to_image = getattr(core, 'figure_to_pil', None)
+            if to_image is not None:
+                self.preview_image = to_image(fig)
+            else:
+                canvas = FigureCanvasAgg(fig)
+                canvas.draw()
+                self.preview_image = Image.fromarray(np.asarray(canvas.buffer_rgba())).copy()
+            self._distribution_preview_dpi = (size, dpi)
             self.view = 'distribution'
             self.info.set(T('平均值 ± 标准差 = {mean} ± {std} nm   ·   N = {n}   ·   高斯 MLE (ddof=0)').format(mean=f"{r['mean_nm']:.4f}", std=f"{r['std_nm']:.4f}", n=r['N']))
             self.say(T('粒径分布预览已更新'), 'ok')
@@ -839,7 +1039,7 @@ class TEMView(ttk.Frame):
             return
         if self.display_source is not self.preview_image:
             self.display_source = self.preview_image
-            self.display_rgb = self.preview_image.convert('RGB')
+            self.display_rgb = _to_display_rgb(self.preview_image)
             self.display_thumbnail = self.display_rgb.copy()
             self.display_thumbnail.thumbnail((768, 768), Image.Resampling.BILINEAR)
         source, sampling = self.display_rgb, 1
@@ -850,7 +1050,7 @@ class TEMView(ttk.Frame):
                                     (sampling / scale, 0, -ox * sampling / scale, 0, sampling / scale, -oy * sampling / scale),
                                     resample=Image.Resampling.BILINEAR if quick else Image.Resampling.BICUBIC,
                                     fillcolor=self.theme.c['image_bg'])
-        photo = ImageTk.PhotoImage(viewport)
+        photo = ImageTk.PhotoImage(viewport, master=self.canvas)
         if self.image_item is None:
             self.canvas.delete('all')
             self.image_item = self.canvas.create_image(0, 0, anchor='nw', image=photo)
@@ -880,6 +1080,11 @@ class TEMView(ttk.Frame):
 
     def flush_preview(self):
         self.render_pending = None
+        if self.view == 'distribution' and self._distribution_preview_dpi:
+            size, dpi = self._distribution_preview_dpi
+            if self._viewport_dpi(size) != dpi:
+                self.refresh_distribution(quiet=True)
+                return
         self.draw_preview()
 
     def fit_preview(self):
@@ -908,6 +1113,8 @@ class TEMView(ttk.Frame):
                 return 'break'
             factor = 1.03 ** step
         else:
+            if event.delta == 0:
+                return 'break'
             factor = 1.15 if event.delta > 0 else 1 / 1.15
         self.zoom_preview(factor, (event.x_root - self.canvas.winfo_rootx(), event.y_root - self.canvas.winfo_rooty()))
         return 'break'
@@ -1026,7 +1233,7 @@ class TEMView(ttk.Frame):
                     self.vars['inset_enabled'].set('Yes')
                     w, h = self.preview_image.size
                     ratio = (y1 - y0 + 1) / (x1 - x0 + 1)
-                    width = min(500, w - 40, int((h - 40) / ratio))
+                    width = max(80, min(500, w - 40, int((h - 40) / ratio)))
                     self.vars['inset_width'].set(str(width))
                     self.vars['inset_x'].set(str(max(0, w - width - 20)))
                     self.vars['inset_y'].set('20')
@@ -1089,15 +1296,16 @@ class TEMView(ttk.Frame):
                 self.fail(e)
 
     def set_csv(self, path):
-        with path.open(encoding='utf-8-sig', newline='') as f:
-            fields = csv.DictReader(f).fieldnames or []
-        columns = [c for c in fields if c.strip()]
-        if not columns:
-            raise ValueError(T('CSV 中没有带名称的列'))
+        path = Path(path)
+        self._set_csv(path, _csv_columns(path))
+
+    def _set_csv(self, path, columns):
         self.csv_path = path
-        self.csv_label.config(text=path.name)
+        self.csv_label.config(text=path.name if path else T('尚未选择 CSV'))
         self.column_widget.configure(values=columns)
-        if self.vars['column'].get() not in columns:
+        if not columns:
+            self.vars['column'].set('')
+        elif self.vars['column'].get() not in columns:
             self.vars['column'].set('diameter_nm' if 'diameter_nm' in columns else columns[0])
 
     def _show_progress_overlay(self, cancellable=False):
@@ -1171,8 +1379,12 @@ class TEMView(ttk.Frame):
         if options is None:
             return
         try:
-            options['directory'].mkdir(parents=True, exist_ok=True)
             args = self.dist_args(options['directory'])
+            width, height = getattr(core, 'DISTRIBUTION_FIGSIZE', (6.4, 4.8))
+            if args.dpi ** 2 * width * height > 100_000_000:
+                mark_valid(self.field_widgets.get('dpi'), False)
+                raise ValueError(T('导出图片超过 1 亿像素，请减小尺寸或 DPI。'))
+            options['directory'].mkdir(parents=True, exist_ok=True)
             args.distribution_name, args.distribution_formats = options['name'], options['formats']
             r = core.distribution(args)
             if options['report']:
@@ -1181,12 +1393,29 @@ class TEMView(ttk.Frame):
         except Exception as e:
             self.fail(e)
 
+    def copy_image(self):
+        try:
+            if self.view == 'distribution' and self.csv_path:
+                args = self.dist_args(self.temp.name, preview=True)
+                figure, _ = core.distribution_figure(args)
+                copy_plot_image(self, figure)
+            elif self.current:
+                image, _ = core.redraw(self.current, self.get_args(), render_only=True)
+                copy_plot_image(self, image)
+        except Exception as exc:
+            messagebox.showerror(T('复制图片失败'), T(TEM_ERRORS.get(str(exc), str(exc))))
+
     def cancel_batch(self):
-        if self._batch_token is not None:
+        if self._cancel_batch_action is not None:
+            self._cancel_batch_action()
+        elif self._batch_token is not None:
             self._batch_token.cancel()
 
     def export_all(self):
         self.store()
+        if self._batch_active:
+            self.say(T('上一轮批量导出正在结束，请稍候…'), 'error')
+            return
         if not self.files:
             messagebox.showinfo(T('添加图片'), T('请先添加 TIFF 图片。'))
             return
@@ -1198,82 +1427,138 @@ class TEMView(ttk.Frame):
             counts = Counter(p.stem.casefold() for p in files)
             prefix = core.export_stem('.', options['name'], 'batch', {'.png', '.tif', '.tiff', '.pdf', '.svg'}).name if options['name'] else None
             jobs = []
-            targets = []
+            targets = set()
             # Validate output filenames purely via path planning without rendering each image twice.
             for index, path in enumerate(files, 1):
                 args = self.get_args(self.settings[str(path)], options['directory'], with_ui_progress=False)
                 args.tem_formats = options['formats']
                 args.tem_name = f'{prefix}_{index:03}' if prefix else f'{path.stem}_scalebar_{index:03}' if counts[path.stem.casefold()] > 1 else None
-                _, _, planned = core.planned_tem_outputs(path, args)
-                targets.extend(str(Path(p).resolve()).casefold() for p in planned)
-                jobs.append((path, args))
-            if len(targets) != len(set(targets)):
-                raise ValueError(T('输出文件名重复，请换一个批量前缀。'))
+                stem, _, planned = core.planned_tem_outputs(path, args)
+                keys = {str(Path(p).resolve()).casefold() for p in planned}
+                if targets & keys or len(keys) != len(planned):
+                    raise ValueError(T('输出文件名重复，请换一个批量前缀。'))
+                targets.update(keys)
+                jobs.append((path, args, stem, planned))
+            report_path = None
+            if options['report']:
+                report_path = options['directory'] / ((prefix + '_report.json') if prefix else 'tem_export_report.json')
+                targets.add(str(report_path.resolve()).casefold())
         except Exception as e:
             self.fail(e)
             return
 
         total = len(jobs)
+        done_ref = [0]
+        worker_done = threading.Event()
+        active = self.app._active_tem_outputs
+        condition = self.app._tem_output_condition
+
+        def worker(token):
+            reports = []
+            owns_outputs = False
+            try:
+                with condition:
+                    while not token.cancelled and active & targets:
+                        condition.wait(timeout=.1)
+                    if token.cancelled:
+                        return reports
+                    active.update(targets)
+                    owns_outputs = True
+                # A renderer already in progress can finish after cancellation. Only publish while active.
+                Path(options['directory']).mkdir(parents=True, exist_ok=True)
+                with tempfile.TemporaryDirectory(prefix='.tem-export-', dir=options['directory']) as staging:
+                    for idx, (path, args, stem, planned) in enumerate(jobs, 1):
+                        if token.cancelled:
+                            return reports
+                        message = T('正在批量导出 ({done}/{total})：{name}…').format(done=idx, total=total, name=path.name)
+                        token.progress((idx - 1) * 100 / total, message)
+                        args.progress = lambda p, _m, base=idx - 1, msg=message: token.progress((base + p / 100) * 100 / total, msg)
+                        args.output_dir = Path(staging)
+                        report = core.redraw(path, args)
+                        for output in map(Path, planned):
+                            if token.cancelled:
+                                return reports
+                            os.replace(Path(staging) / output.name, output)
+                        reports.append(dict(report, output_stem=str(stem), output_files=planned))
+                        done_ref[0] = idx
+                    if report_path is not None and not token.cancelled:
+                        write_json_atomic(report_path, reports)
+                return reports
+            finally:
+                if owns_outputs:
+                    with condition:
+                        active.difference_update(targets)
+                        condition.notify_all()
+                worker_done.set()
+
         runner = getattr(self.app, 'tasks', None)
         if runner is None:
             try:
-                reports = [core.redraw(path, args) for path, args in jobs]
-                self._finish_batch(reports, options, prefix)
+                self._finish_batch(worker(CancelToken()), options)
             except Exception as e:
                 self.fail(e)
             return
 
+        self._batch_active = True
+        self.cancel_batch_btn.state(['!disabled'])
         self._show_progress_overlay(cancellable=True)
         self.overlay_progress.set(0)
-
-        def worker(token):
-            reports = []
-            for idx, (path, args) in enumerate(jobs, 1):
-                if token.cancelled:
-                    return ('cancelled', reports, idx - 1)
-                token.progress((idx - 1) * 100 / max(1, total),
-                               T('正在批量导出 ({done}/{total})：{name}…').format(done=idx, total=total, name=path.name))
-                args.progress = lambda p, m, base=idx - 1: token.progress(
-                    (base + p / 100) * 100 / max(1, total),
-                    T('正在批量导出 ({done}/{total})：{name}…').format(done=base + 1, total=total, name=path.name))
-                reports.append(core.redraw(path, args))
-            return ('ok', reports, total)
 
         def on_progress(pct, msg):
             self.overlay_progress.set(pct)
             self.overlay_progress_text.set(msg)
             self.app.status(msg, 'busy', timeout=None)
 
-        def on_result(outcome):
+        def on_result(reports):
             self._batch_token = None
+            self._batch_active = False
+            self._cancel_batch_action = None
             self._hide_progress_overlay()
-            status, reports, done_count = outcome
-            if status == 'cancelled':
-                self.say(T('批量导出已取消（已完成 {done}/{total}）').format(done=done_count, total=total), 'info')
-                return
-            self._finish_batch(reports, options, prefix)
+            self._finish_batch(reports, options)
 
         def on_error(err):
             self._batch_token = None
+            self._batch_active = False
+            self._cancel_batch_action = None
             self._hide_progress_overlay()
             self.fail(err)
 
-        self._batch_token = runner.run(worker, key='tem_batch', on_progress=on_progress, on_result=on_result, on_error=on_error)
-        # Also track cancellation immediately if user clicks Cancel
+        try:
+            self._batch_token = runner.run(worker, key='tem_batch', on_progress=on_progress, on_result=on_result, on_error=on_error)
+        except Exception as exc:
+            on_error(exc)
+            return
         orig_cancel = self._batch_token.cancel
+
+        def _finish_cancel():
+            self._batch_wait_job = None
+            if not worker_done.is_set():
+                if self.winfo_exists():
+                    self._batch_wait_job = self.after(50, _finish_cancel)
+                return
+            self._batch_token = None
+            self._batch_active = False
+            self._cancel_batch_action = None
+            if self.winfo_exists():
+                self.cancel_batch_btn.state(['!disabled'])
+                self._hide_progress_overlay()
+                self.say(T('批量导出已取消（已完成 {done}/{total}）').format(done=done_ref[0], total=total), 'info')
 
         def cancel_and_notify():
             orig_cancel()
-            self._batch_token = None
-            self._hide_progress_overlay()
-            self.say(T('批量导出已取消（已完成 {done}/{total}）').format(done=0, total=total), 'info')
+            self.cancel_batch_btn.state(['disabled'])
+            self.overlay_progress_text.set(T('正在取消批量导出…'))
+            if worker_done.is_set():
+                _finish_cancel()
+            else:
+                if self._batch_wait_job is not None:
+                    self.after_cancel(self._batch_wait_job)
+                self._batch_wait_job = self.after(50, _finish_cancel)
 
+        self._cancel_batch_action = cancel_and_notify
         self.cancel_batch_btn.configure(command=cancel_and_notify)
 
-    def _finish_batch(self, reports, options, prefix):
-        if options['report']:
-            report_path = options['directory'] / ((prefix + '_report.json') if prefix else 'tem_export_report.json')
-            report_path.write_text(json.dumps(reports, indent=2), encoding='utf-8')
+    def _finish_batch(self, reports, options):
         self.say(T('已导出 {n} 张 TEM 图到 {folder}').format(n=len(reports), folder=options['directory']), 'ok')
         messagebox.showinfo(T('导出完成'), T('{n} 张 TEM 图已导出到：\n{folder}').format(n=len(reports), folder=options['directory']))
 
@@ -1283,9 +1568,11 @@ class TEMView(ttk.Frame):
         name = filedialog.asksaveasfilename(title=T('保存项目'), defaultextension='.json', filetypes=[(T('TEM 项目'), '*.json')])
         if name:
             try:
-                obj = {'version': 1, 'images': self.settings, 'csv': str(self.csv_path) if self.csv_path else None,
+                order = [str(path) for path in self.files]
+                obj = {'version': 1, 'images': {key: self.settings[key] for key in order}, 'file_order': order,
+                       'csv': str(self.csv_path) if self.csv_path else None,
                        'distribution': {k: self.vars[k].get() for k in DIST_KEYS}}
-                Path(name).write_text(json.dumps(obj, indent=2), encoding='utf-8')
+                write_json_atomic(Path(name), obj)
                 self.say(T('项目已保存'), 'ok')
             except Exception as e:
                 self.fail(e)
@@ -1297,23 +1584,78 @@ class TEMView(ttk.Frame):
 
     def _open_project_path(self, path):
         try:
-            obj = json.loads(Path(path).read_text(encoding='utf-8-sig'))
-            missing = [p for p in obj['images'] if not Path(p).exists()]
-            if missing:
-                raise ValueError(T('找不到项目中的图片：') + missing[0])
-            self.current = None
-            self.files = []
-            self.listbox.delete(0, 'end')
-            self.settings = obj['images']
-            self.load_files(list(self.settings))
-            if obj.get('csv'):
-                self.set_csv(Path(obj['csv']))
-            for k, v in obj.get('distribution', {}).items():
-                if k in self.vars:
-                    self.vars[k].set(v)
-            self.say(T('项目已打开'), 'ok')
+            project = Path(path).resolve()
+            obj = json.loads(project.read_text(encoding='utf-8-sig'))
+            invalid = T('配置文件格式无效')
+            if not isinstance(obj, dict):
+                raise ValueError(invalid)
+            raw_images = obj.get('images', {})
+            dist = obj.get('distribution', {})
+            if not isinstance(raw_images, dict) or not isinstance(dist, dict):
+                raise ValueError(invalid)
+            order = obj.get('file_order', list(raw_images))
+            if (not isinstance(order, list) or not all(isinstance(key, str) for key in order)
+                    or len(order) != len(raw_images) or set(order) != raw_images.keys()):
+                raise ValueError(invalid)
+            normalized = {}
+            files = []
+            for raw_key in order:
+                resolved = (project.parent / raw_key).resolve()
+                if not resolved.is_file():
+                    raise ValueError(T('找不到项目中的图片：') + str(raw_key))
+                value = raw_images[raw_key]
+                if (str(resolved) in normalized or not isinstance(value, dict)
+                        or not all(isinstance(v, (str, int, float, bool)) for v in value.values())):
+                    raise ValueError(invalid)
+                _load_original(resolved)
+                files.append(resolved)
+                normalized[str(resolved)] = self.default_image_settings() | {k: str(v) for k, v in value.items()}
+            csv_name = obj.get('csv')
+            csv_path = (project.parent / csv_name).resolve() if csv_name else None
+            columns = _csv_columns(csv_path) if csv_path else []
+            settings = self._dist_defaults.copy()
+            for key in settings.keys() & dist.keys():
+                if not isinstance(dist[key], (str, int, float, bool)):
+                    raise ValueError(invalid)
+                settings[key] = str(dist[key])
+            if csv_path and dist.get('column') and settings['column'] not in columns:
+                raise ValueError(T('CSV 中找不到所选列 {column}。').format(column=settings['column']))
         except Exception as e:
             self.fail(e)
+            return
+
+        if self.pending is not None:
+            self.after_cancel(self.pending)
+            self.pending = None
+        self.loading = True
+        try:
+            self.current = None
+            self.files, self.settings = files, normalized
+            self.preview_image = self.report = self.display_source = self.photo = None
+            self.display_rgb = self.display_thumbnail = None
+            self._distribution_preview_dpi = None
+            self.render_key = self.viewport_context = None
+            self.view = 'tem'
+            self.mode.set('move')
+            self.listbox.delete(0, 'end')
+            for file in files:
+                self.listbox.insert('end', file.name, path=file)
+            for key, value in settings.items():
+                self.vars[key].set(value)
+            self._set_csv(csv_path, columns)
+            if not files:
+                for key, value in self.default_image_settings().items():
+                    self.vars[key].set(value)
+        finally:
+            self.loading = False
+        if files:
+            self.listbox.selection_set(len(files) - 1)
+            self.select_file()
+        elif csv_path:
+            self.refresh_distribution(quiet=True)
+        if self.preview_image is None:
+            self.draw_preview()
+        self.say(T('项目已打开'), 'ok')
 
     # ---------- shell hooks ----------
     def shortcut_open(self):
@@ -1329,8 +1671,10 @@ class TEMView(ttk.Frame):
         if self._batch_token is not None:
             self._batch_token.cancel()
             self._batch_token = None
-        for job in (self.pending, self.render_pending, self._progress_hide_job):
+        self._batch_active = False
+        self._cancel_batch_action = None
+        for job in (self.pending, self.render_pending, self._progress_hide_job, self._batch_wait_job):
             if job:
                 self.after_cancel(job)
-        self.pending = self.render_pending = self._progress_hide_job = None
+        self.pending = self.render_pending = self._progress_hide_job = self._batch_wait_job = None
         self.temp.cleanup()

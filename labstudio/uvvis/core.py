@@ -1,23 +1,33 @@
-"""UV-Vis spectrum reading and normalization (copied unchanged from UV-Vis Plotter)."""
+"""UV-Vis spectrum reading and normalization."""
 import csv
 import math
 from pathlib import Path
 
 import numpy as np
+from ..paths import decode_text
 
 MODES = ('Global maximum', 'Maximum in wavelength range', 'Raw absorbance')
 
 
 def read_spectrum(path):
-    text = Path(path).read_bytes()
-    for encoding in ('utf-8-sig', 'utf-16', 'cp1252'):
-        try:
-            content = text.decode(encoding)
-            break
-        except UnicodeError:
-            continue
-    else:
-        raise ValueError('Cannot decode this file.')
+    raw = Path(path).read_bytes()
+    bom = raw.startswith((b'\xff\xfe', b'\xfe\xff'))
+    if b'\0' not in raw or bom:
+        return _read_rows(decode_text(raw))
+    try:
+        return _read_rows(decode_text(raw))
+    except (ValueError, UnicodeError):
+        even_nuls, odd_nuls = raw[::2].count(b'\0'), raw[1::2].count(b'\0')
+        encodings = ('utf-16-le', 'utf-16-be') if odd_nuls >= even_nuls else ('utf-16-be', 'utf-16-le')
+        for encoding in encodings:
+            try:
+                return _read_rows(raw.decode(encoding))
+            except (UnicodeError, ValueError):
+                continue
+        raise
+
+
+def _read_rows(content):
     lines = content.splitlines()
     marker = next((i for i, s in enumerate(lines) if s.strip().upper().startswith('XYDATA')), None)
     rows = []
@@ -48,6 +58,28 @@ def read_spectrum(path):
     data = np.asarray(rows)
     data = data[np.argsort(data[:, 0], kind='stable')]
     return data[:, 0], data[:, 1]
+
+
+def decimate_spectrum(x, y, max_buckets=2400):
+    """Reduce a monotonic trace to its first, last, minimum and maximum points in each x bin."""
+    x, y = np.asarray(x), np.asarray(y)
+    if max_buckets < 1:
+        raise ValueError('Preview requires at least one pixel bucket')
+    if len(x) <= max_buckets or not (np.isfinite(x).all() and np.isfinite(y).all()):
+        return x, y
+    limits = np.linspace(x[0], x[-1], max_buckets + 1)[1:-1]
+    boundaries = (np.searchsorted(x, limits) if x[0] <= x[-1] else
+                  len(x) - np.searchsorted(x[::-1], limits, side='right'))
+    edges = np.unique(np.r_[0, boundaries, len(x)])
+    starts, ends = edges[:-1], edges[1:]
+    lengths = ends - starts
+    indices = np.arange(len(x))
+    low = np.repeat(np.minimum.reduceat(y, starts), lengths)
+    high = np.repeat(np.maximum.reduceat(y, starts), lengths)
+    minima = np.minimum.reduceat(np.where(y == low, indices, len(x)), starts)
+    maxima = np.minimum.reduceat(np.where(y == high, indices, len(x)), starts)
+    keep = np.unique(np.r_[starts, ends - 1, minima, maxima])
+    return x[keep], y[keep]
 
 
 def normalize(x, y, mode, low=None, high=None):

@@ -5,17 +5,23 @@ saved as JSON and redrawn identically. Text labels can be moved by an offset in 
 label artist with its id, the trace geometry and a list of overlaps, so the view can offer dragging and warnings.
 """
 import functools
+import hashlib
 import io
 import json
 import os
 import re
+import stat
+import sys
 
 import numpy as np
+from matplotlib.colors import to_rgb
 from matplotlib.gridspec import GridSpec
 from matplotlib.ticker import MaxNLocator
 from matplotlib.transforms import ScaledTranslation
 
 from ..i18n import T
+from ..paths import file_digest
+from ..uvvis.core import decimate_spectrum as decimate_trace
 
 # Okabe-Ito colour-blind-safe palette (no red / green pair)
 PALETTE = {'black': '#000000', 'blue': '#0072B2', 'orange': '#E69F00', 'pink': '#CC79A7', 'sky': '#56B4E9',
@@ -46,10 +52,17 @@ def default_doc():
 
 
 # ------------------------------------------------------------------ reading
-def read_jcamp(path):
+def _read_version(path, digest=None):
+    with open(path, 'rb') as stream:
+        raw = stream.read()
+    if digest is not None and hashlib.blake2b(raw, digest_size=16).digest() != digest:
+        raise OSError(f'Bruker file changed while reading: {path}')
+    return raw
+
+
+def read_jcamp(path, *, digest=None):
     """##$KEY= value pairs of a Bruker parameter file (acqus, procs)."""
-    with open(path, encoding='latin-1') as stream:
-        text = stream.read()
+    text = _read_version(path, digest).decode('latin-1').replace('\r\n', '\n').replace('\r', '\n')
     out = {}
     for m in re.finditer(r'##\$([A-Za-z0-9_]+)=\s*(<([^>]*)>|\([^)]*\)[^#]*|[^\n]*)', text):
         key, raw = m.group(1), m.group(2).strip()
@@ -85,54 +98,118 @@ def kind_of(nuc, pulprog):
     return nuc or '?'
 
 
-@functools.lru_cache(maxsize=96)
 def read_bruker(pdata):
     """Real part of a processed 1D spectrum (…/expno/pdata/1) on TopSpin's own ppm axis."""
-    procs = read_jcamp(os.path.join(pdata, 'procs'))
-    acqus = read_jcamp(os.path.join(os.path.dirname(os.path.dirname(pdata)), 'acqus'))
-    if os.path.isfile(os.path.join(os.path.dirname(os.path.dirname(pdata)), 'acqu2s')):
+    pdata = os.path.realpath(pdata)
+    experiment = os.path.dirname(os.path.dirname(pdata))
+    if any(os.path.isfile(os.path.join(experiment, name)) for name in ('acqu2s', '.acqu2s.icloud')):
         raise ValueError('2D data are not supported')
+    files = os.path.join(pdata, '1r'), os.path.join(pdata, 'procs'), os.path.join(experiment, 'acqus')
+    for path in files:
+        status = _bruker_file(path)
+        if status == 'offline':
+            raise ValueError(f'Download the original Bruker file before reading: {path}')
+        if status is None:
+            raise FileNotFoundError(f'Missing required Bruker file: {path}')
+    data = _read_bruker(pdata, *(file_digest(path) for path in files))
+    return dict(data, ppm=data['ppm'].view(), d=data['d'].view())
+
+
+@functools.lru_cache(maxsize=96)
+def _read_bruker(pdata, spectrum_version, procs_version, acqus_version):
+    procs = read_jcamp(os.path.join(pdata, 'procs'), digest=procs_version)
+    acqus = read_jcamp(os.path.join(os.path.dirname(os.path.dirname(pdata)), 'acqus'), digest=acqus_version)
     order = '>' if int(procs.get('BYTORDP', 0)) == 1 else '<'
-    dtype = order + ('f8' if int(procs.get('DTYPP', 0)) == 2 else 'i4')
-    d = np.fromfile(os.path.join(pdata, '1r'), dtype=dtype).astype(float)
-    d *= 2.0 ** int(procs.get('NC_proc', 0))
+    dtype = np.dtype(order + {1: 'f4', 2: 'f8'}.get(int(procs.get('DTYPP', 0)), 'i4'))
+    raw = _read_version(os.path.join(pdata, '1r'), spectrum_version)
+    si = int(procs.get('SI', 0) or 0)
+    if si > len(raw) // dtype.itemsize:
+        raise ValueError('Bruker 1r file is shorter than procs SI')
+    if len(raw) % dtype.itemsize:
+        raise ValueError('Bruker 1r file has an incomplete stored sample')
+    stored = np.frombuffer(raw, dtype)
+    if si > 0 and stored.size > si:
+        if np.any(stored[si:] != 0):
+            raise ValueError('Bruker 1r file contains non-zero data beyond procs SI')
+        stored = stored[:si]
+    d = stored.astype(float)
     n = d.size
+    if not n:
+        raise ValueError('The processed spectrum is empty')
+    d *= 2.0 ** int(procs.get('NC_proc', 0))
     ppm = float(procs['OFFSET']) - np.arange(n) * float(procs['SW_p']) / float(procs['SF']) / n
+    d.setflags(write=False)
+    ppm.setflags(write=False)
     nuc = str(acqus.get('NUC1', '?'))
     pulprog = str(acqus.get('PULPROG', ''))
-    return {'ppm': ppm, 'd': d, 'nuc': nuc, 'pulprog': pulprog, 'solvent': str(acqus.get('SOLVENT', '')),
+    return {'ppm': ppm, 'd': d, 'sigma': noise_of(d), 'nuc': nuc, 'pulprog': pulprog, 'solvent': str(acqus.get('SOLVENT', '')),
             'sf': float(procs['SF']), 'kind': kind_of(nuc, pulprog)}
+
+
+def _dataless(st):
+    flags = getattr(st, 'st_flags', 0) & 0x40000000
+    if sys.platform == 'win32':
+        # OFFLINE, RECALL_ON_OPEN, and RECALL_ON_DATA_ACCESS.
+        flags |= getattr(st, 'st_file_attributes', 0) & (0x00001000 | 0x00040000 | 0x00400000)
+    return bool(flags)
 
 
 def _is_dataless(path) -> bool:
     try:
-        return bool(getattr(os.stat(path, follow_symlinks=False), 'st_flags', 0) & 0x40000000)
+        return _dataless(os.stat(path, follow_symlinks=False))
     except OSError:
         return True
 
 
-def scan(root, max_depth=4):
+def _bruker_file(path):
+    """The stat of a local required file, 'offline' for a placeholder, or None if missing."""
+    folder, name = os.path.split(path)
+    if os.path.isfile(os.path.join(folder, f'.{name}.icloud')):
+        return 'offline'
+    try:
+        info = os.stat(path, follow_symlinks=False)
+        if not _dataless(info) and stat.S_ISLNK(info.st_mode):
+            info = os.stat(path)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return 'offline'
+    if _dataless(info):
+        return 'offline'
+    return info if stat.S_ISREG(info.st_mode) else None
+
+
+@functools.lru_cache(maxsize=512)
+def _scan_acqus(path, version):
+    return read_jcamp(path)
+
+
+def scan(root, max_depth=4, cancel_check=None):
     """Every 1D experiment below root, including cloud-only placeholders."""
     items = []
     root = os.path.normpath(root)
     for dirpath, dirs, files in os.walk(root):
+        if cancel_check and cancel_check():
+            break
         if os.path.relpath(dirpath, root).count(os.sep) >= max_depth:
             dirs[:] = []
         if 'acqus' not in files and '.acqus.icloud' not in files:
             continue
         pdata = os.path.join(dirpath, 'pdata', '1')
-        spectrum = os.path.join(pdata, '1r')
-        has_spectrum = os.path.isfile(spectrum)
-        if not has_spectrum and not os.path.isfile(os.path.join(pdata, '.1r.icloud')):
+        acqus = os.path.join(dirpath, 'acqus')
+        acquisition = _bruker_file(acqus)
+        statuses = acquisition, _bruker_file(os.path.join(pdata, '1r')), _bruker_file(os.path.join(pdata, 'procs'))
+        if None in statuses:
             continue
         dirs[:] = []
         if 'acqu2s' in files or '.acqu2s.icloud' in files:
             continue
-        acqus = os.path.join(dirpath, 'acqus')
         par = None
-        if 'acqus' in files and has_spectrum and not (_is_dataless(acqus) or _is_dataless(spectrum)):
+        if 'offline' not in statuses:
             try:
-                par = read_jcamp(acqus)
+                version = (acquisition.st_dev, acquisition.st_ino, acquisition.st_mtime_ns,
+                           acquisition.st_ctime_ns, acquisition.st_size)
+                par = _scan_acqus(acqus, version)
             except OSError:  # e.g. a OneDrive file that is not downloaded
                 pass
         rel = os.path.relpath(dirpath, root).replace('\\', '/')
@@ -157,8 +234,19 @@ def scan(root, max_depth=4):
 
 # ------------------------------------------------------------------ referencing
 def noise_of(d):
-    """Robust noise level: 10th percentile of the standard deviations of 64 chunks."""
-    return float(np.percentile([np.std(c) for c in np.array_split(d, 64)], 10))
+    """Robust noise level: 10th percentile of the standard deviations of up to 64 chunks."""
+    d = np.asarray(d)
+    valid = np.isfinite(d)
+    if not valid.all():
+        d = d[valid]
+    if not len(d):
+        return 0.0
+    chunks = min(64, max(1, len(d) // 4))
+    return float(np.percentile([np.std(c) for c in np.array_split(d, chunks)], 10))
+
+
+def _sigma(spectrum):
+    return spectrum['sigma'] if 'sigma' in spectrum else noise_of(spectrum['d'])
 
 
 def _quintet_center(ppm, d, target, sf, sigma):
@@ -192,7 +280,7 @@ def solvent_shift(sp):
     target, how = rule
     ppm, d = sp['ppm'], sp['d']
     if how == 'quintet':
-        c = _quintet_center(ppm, d, target, sp['sf'], noise_of(d))
+        c = _quintet_center(ppm, d, target, sp['sf'], _sigma(sp))
     else:
         span = 0.3 if sp['nuc'] == '1H' else 2.5
         w = (ppm > target - span) & (ppm < target + span)
@@ -207,10 +295,11 @@ def sibling_13c(pdata):
     sample_dir = os.path.dirname(os.path.dirname(os.path.dirname(pdata)))
     for e in sorted(os.listdir(sample_dir)):
         cand = os.path.join(sample_dir, e, 'pdata', '1')
-        if not os.path.isfile(os.path.join(cand, '1r')):
+        spectrum, acqus = os.path.join(cand, '1r'), os.path.join(sample_dir, e, 'acqus')
+        if not os.path.isfile(spectrum) or any(_is_dataless(path) for path in (spectrum, acqus, os.path.join(cand, 'procs'))):
             continue
         try:
-            par = read_jcamp(os.path.join(sample_dir, e, 'acqus'))
+            par = read_jcamp(acqus)
         except OSError:
             continue
         if par.get('NUC1') == '13C' and kind_of('13C', par.get('PULPROG')) == '13C':
@@ -253,7 +342,7 @@ def auto_flip(pdata, shift):
 def default_range(sp, shift):
     """ppm window holding every signal above 12 sigma, with 5 % padding."""
     ppm, d = sp['ppm'] + shift, np.abs(sp['d'])
-    idx = np.where(d > 12 * noise_of(sp['d']))[0]
+    idx = np.where(d > 12 * _sigma(sp))[0]
     if len(idx) < 2:
         return [round(float(ppm.max()), 2), round(float(ppm.min()), 2)]
     hi, lo = ppm[idx].max(), ppm[idx].min()
@@ -276,12 +365,17 @@ def nearest_peak(pdata, shift, flip, ppm0, window):
 
 def spectrum(pdata, shift=0.0, flip=False):
     sp = read_bruker(pdata)
-    return sp['ppm'] + shift, sp['d'] * (-1 if flip else 1), noise_of(sp['d']), sp['sf']
+    return sp['ppm'] + shift, sp['d'] * (-1 if flip else 1), _sigma(sp), sp['sf']
 
 
 def pick_peaks(ppm, d, sigma, sf, thr=10.0, min_ratio=0.005, window=None):
     """Local maxima above max(thr x sigma, min_ratio x tallest) that stand out from both sides by 3 sigma."""
+    if len(ppm) < 2:
+        return []
     hz_per_pt = abs(ppm[0] - ppm[1]) * sf
+    if not np.isfinite(hz_per_pt) or hz_per_pt <= 0:
+        return []
+    sigma = max(0.0, float(sigma))
     w = max(2, int(round(1.5 / hz_per_pt)))  # ~1.5 Hz either side
     sel = np.ones(d.size, bool) if window is None else (ppm < max(window)) & (ppm > min(window))
     idx = np.where(sel)[0]
@@ -289,6 +383,8 @@ def pick_peaks(ppm, d, sigma, sf, thr=10.0, min_ratio=0.005, window=None):
         return []
     y = d
     top = float(y[sel].max())
+    if top <= 0:
+        return []
     level = max(thr * sigma, min_ratio * top)
     reach = max(w, int(round(30 / hz_per_pt)))  # look up to 30 Hz either side for the prominence
     out = []
@@ -308,7 +404,8 @@ def pick_peaks(ppm, d, sigma, sf, thr=10.0, min_ratio=0.005, window=None):
             lows.append(low)
         if y[i] - max(lows) < max(6 * sigma, 0.03 * y[i]):
             continue
-        out.append({'ppm': float(ppm[i]), 'height': float(y[i]), 'snr': float(y[i] / sigma), 'i': int(i)})
+        snr = float(y[i] / sigma) if sigma else float('inf')
+        out.append({'ppm': float(ppm[i]), 'height': float(y[i]), 'snr': snr, 'i': int(i)})
     return out
 
 
@@ -323,8 +420,8 @@ def integrate(ppm, d, hi, lo, edge=4):
     return float(np.sum(y - base) * abs(ppm[1] - ppm[0]))
 
 
-def multiplicity(lines, sf):
-    """s / d / t / q / quint / dd / m from the line heights and spacings (Hz) of one multiplet."""
+def multiplicity(lines, sf, *, include_secondary=False):
+    """Classify the multiplet and return J in Hz. With include_secondary, a dd returns both values."""
     n = len(lines)
     if n == 0:
         return '', None
@@ -345,7 +442,8 @@ def multiplicity(lines, sf):
             if np.all(np.abs(ratio - expect) < 0.35):
                 return {3: 't', 4: 'q', 5: 'quint'}[n], j
     if n == 4 and abs(gaps[0] - gaps[2]) < 0.25 * gaps[0] + 0.3:
-        return 'dd', float(gaps[0])
+        j1 = float((gaps[0] + gaps[2]) / 2)
+        return 'dd', (j1, j1 + float(gaps[1])) if include_secondary else j1
     return 'm', None
 
 
@@ -408,12 +506,17 @@ def auto_ranges(ppm, d, sigma, sf, thr=10.0, min_ratio=0.005, gap_hz=2.0, window
             if l['i'] not in seen:
                 seen.add(l['i'])
                 uniq.append(l)
-        mult, j = multiplicity(uniq, sf)
+        mult, j = multiplicity(uniq, sf, include_secondary=True)
+        j2 = None
+        if mult == 'dd':
+            j, j2 = j
         seg = d[a:b + 1]
         center = float(np.sum(ppm[a:b + 1] * np.clip(seg, 0, None)) / max(np.sum(np.clip(seg, 0, None)), 1e-30))
         out.append({'hi': round(hi, 4), 'lo': round(lo, 4), 'center': round(center, 4), 'mult': mult,
                     'J': None if j is None else round(j, 1), 'lines': len(uniq), 'area': integrate(ppm, d, hi, lo),
                     'solvent': bool(solvent_ppm is not None and lo - 0.02 <= solvent_ppm <= hi + 0.02)})
+        if j2 is not None:
+            out[-1]['J2'] = round(j2, 1)
     out.sort(key=lambda r: -r['center'])
     return out
 
@@ -532,10 +635,9 @@ def structure_image(smiles, highlight_json, notes_json):
             a.SetProp('atomLabel', "R'" if a.GetAtomMapNum() == 2 else 'R')
         a.SetAtomMapNum(0)
     for idx, txt in json.loads(notes_json).items():
-        if int(idx) < mol.GetNumAtoms():
+        if 0 <= int(idx) < mol.GetNumAtoms():
             mol.GetAtomWithIdx(int(idx)).SetProp('atomNote', txt)
-    cols = {int(i): tuple(int(hexc(c)[k:k + 2], 16) / 255 for k in (1, 3, 5))
-            for i, c in json.loads(highlight_json).items() if int(i) < mol.GetNumAtoms()}
+    cols = {int(i): to_rgb(hexc(c)) for i, c in json.loads(highlight_json).items() if 0 <= int(i) < mol.GetNumAtoms()}
     dr = rdMolDraw2D.MolDraw2DCairo(420, 200)
     o = dr.drawOptions()
     o.clearBackground = False
@@ -563,7 +665,7 @@ def pick_font(name):
         return 'DejaVu Sans'
 
 
-def render(doc, fig):
+def render(doc, fig, preview=False):
     """Draw doc on fig (cleared first). Returns geometry for interaction and a list of label overlaps."""
     fig.clear()
     fs = float(doc.get('fs', 8))
@@ -586,6 +688,7 @@ def render(doc, fig):
         return t
 
     traces = [t for t in doc.get('traces', []) if t.get('visible', True)]
+    first_spectrum = read_bruker(traces[0]['path']) if traces else None
     structs = [s for s in doc.get('structures', []) if s.get('smiles')]
     if structs and not rdkit_available():
         issues.append({'ids': [], 'msg': T('绘制结构式需要安装 RDKit（pip install rdkit）')})
@@ -593,7 +696,7 @@ def render(doc, fig):
     sfrac = float(doc.get('struct_frac', 0.26)) if structs else 0.0
     segs = [list(map(float, s)) for s in (doc.get('segments') or [])]
     if not segs and traces:
-        segs = [list(traces[0].get('range') or default_range(read_bruker(traces[0]['path']), traces[0].get('shift', 0)))]
+        segs = [list(traces[0].get('range') or default_range(first_spectrum, traces[0].get('shift', 0)))]
     if not segs:
         segs = [[10.0, 0.0]]
     widths = [abs(a - b) for a, b in segs]
@@ -614,17 +717,16 @@ def render(doc, fig):
     trace_lines = {}
     common_sc = 1.0
     if traces:
-        sp0 = read_bruker(traces[0]['path'])
-        p0 = sp0['ppm'] + float(traces[0].get('shift', 0))
+        p0 = first_spectrum['ppm'] + float(traces[0].get('shift', 0))
         m = (p0 < segs[0][0]) & (p0 > segs[0][1])
-        common_sc = float(np.abs(sp0['d'][m]).max()) if m.any() else 1.0
+        common_sc = float(np.abs(first_spectrum['d'][m]).max()) if m.any() else 1.0
 
     for ti, tr in enumerate(traces):
-        sp = read_bruker(tr['path'])
+        sp = read_bruker(tr['path']) if ti else first_spectrum
         first_nuc = first_nuc or sp['nuc']
         ppm = sp['ppm'] + float(tr.get('shift', 0))
         d = sp['d'] * (-1 if tr.get('flip') else 1)
-        sig = noise_of(sp['d'])
+        sig = _sigma(sp)
         pos = n - 1 - ti  # the first trace in the list is drawn on top
         off = pos * step + float(tr.get('dy', 0))
         gain = float(tr.get('scale', 1))
@@ -660,7 +762,10 @@ def render(doc, fig):
                     if local_top >= name_y - 0.04:
                         name_y = max(name_y, min(local_top + 0.08, step - 0.22))
             nn = sig / sc * gain
-            line, = ax.plot(ppm[m], y[m] + off, color=color, lw=lw, solid_joinstyle='round')
+            trace_x, trace_y = ppm[m], y[m]
+            if preview and len(trace_x) > 8000:
+                trace_x, trace_y = decimate_trace(trace_x, trace_y, max(1, min(2400, int(ax.bbox.width))))
+            line, = ax.plot(trace_x, trace_y + off, color=color, lw=lw, solid_joinstyle='round')
             line._nmr_trace = tr['id']
             trace_lines[tr['id']]['lines'].append(line)
             if clipped and doc.get('clip_marks', True):
@@ -800,16 +905,18 @@ def draw_integrals(doc, tr, ppm, d, off, axes, segs, put, lw):
     biggest = max([abs(a) for a in areas] or [1]) or 1
     dec = int(integ.get('decimals', 2))
     for r, area, value in zip(ranges, areas, values):
+        lower, upper = sorted((r['lo'], r['hi']))
         for ax, (hi, lo) in zip(axes, segs):
-            c = (r['hi'] + r['lo']) / 2
-            if not lo < c < hi:
+            c = (upper + lower) / 2
+            if not min(lo, hi) < c < max(lo, hi):
                 continue
             if integ.get('show_curves'):
-                w = (ppm <= r['hi']) & (ppm >= r['lo'])
+                w = (ppm <= upper) & (ppm >= lower)
                 if w.sum() > 3:
                     y = d[w] - np.linspace(d[w][:4].mean(), d[w][-4:].mean(), w.sum())
                     cum = np.cumsum(y)  # rises from left (high ppm) to right, as in TopSpin
-                    cum = cum / (cum.max() or 1) * 0.45 * abs(area) / biggest
+                    denom = float(np.max(np.abs(cum))) or 1.0
+                    cum = cum / denom * 0.45 * abs(area) / biggest
                     ln, = ax.plot(ppm[w], off + 0.05 + cum, color='#555555', lw=lw * 0.9)
                     ln._nmr_trace = tr['id']
             if integ.get('show_values') and value is not None:
@@ -875,5 +982,4 @@ def write_demo_bruker(folder, nuc='1H', solvent='CDCl3', peaks=((7.26, 1.0, 0.00
         f.write(f'##TITLE= demo\n##$SI= {n}\n##$OFFSET= {offset}\n##$SW_p= {sw * sf}\n##$SF= {sf}\n'
                 f'##$BYTORDP= 0\n##$DTYPP= 0\n##$NC_proc= 0\n##END=\n')
     (np.round(y / np.abs(y).max() * 2e8)).astype('<i4').tofile(os.path.join(folder, 'pdata', '1', '1r'))
-    read_bruker.cache_clear()
     return os.path.join(folder, 'pdata', '1')

@@ -3,6 +3,8 @@ from pathlib import Path
 import re
 import numpy as np
 
+from ..paths import decode_text
+
 
 SUBSCRIPT_DIGITS = str.maketrans('0123456789', '₀₁₂₃₄₅₆₇₈₉')
 
@@ -34,7 +36,7 @@ def card_title(name, formula='', number=''):
 
 def read_xy(path):
     rows = []
-    for line_number, line in enumerate(Path(path).read_text(encoding='utf-8-sig').splitlines(), 1):
+    for line_number, line in enumerate(decode_text(Path(path).read_bytes()).splitlines(), 1):
         line = line.strip()
         if not line or line.startswith(('#', '!', ';')):
             continue
@@ -43,7 +45,7 @@ def read_xy(path):
             rows.append([float(parts[0]), float(parts[1])])
         except (IndexError, ValueError) as e:
             # Permit text headers before the first numeric data row only.
-            if not rows and re.search(r'[A-Za-z]', line):
+            if not rows and re.search(r'[^\W\d_]', line):
                 continue
             raise ValueError(f'{Path(path).name}: invalid XY row {line_number}') from e
     peaks = np.asarray(rows, dtype=float)
@@ -100,15 +102,42 @@ def read_cif(path, wavelength=1.54059, upper_angle=100):
         lorentz_polarization = (1 + np.cos(2 * theta)**2) / (np.sin(theta)**2 * np.cos(theta))
         intensity = float(abs(amplitude)**2 * lorentz_polarization)
         reflections.append((angle, intensity, d, tuple(int(v) for v in hkl)))
-    reflections.sort(key=lambda r: r[0])
-    merged = []
+    def hkl_order(hkl):
+        return sum(v < 0 for v in hkl), tuple(-v for v in hkl)
+
+    # The systematic absences omitted by Gemmi and the canceled structure factors have no label.
+    strongest = max((reflection[1] for reflection in reflections), default=0)
+    operations = structure.spacegroup.operations()
+    representatives, families = {}, {}
     for angle, intensity, d, hkl in reflections:
-        if merged and abs(angle - merged[-1]['2theta']) < 1e-5:
-            merged[-1]['intensity'] += intensity
-            merged[-1]['multiplicity'] += 1
+        if intensity <= 1e-6 * strongest:
+            continue
+        representative = representatives.get(hkl)
+        if representative is None:
+            orbit = {tuple(op.apply_to_hkl(hkl)) for op in operations.sym_ops}
+            orbit.update({tuple(-v for v in member) for member in orbit})  # Friedel pairs
+            representative = min(orbit, key=hkl_order)
+            representatives.update(dict.fromkeys(orbit, representative))
+        if representative not in families:
+            h, k, l = representative
+            families[representative] = {'2theta': angle, 'intensity': 0.0, 'd': d,
+                                        'h': h, 'k': k, 'l': l, 'multiplicity': 0}
+        families[representative]['intensity'] += intensity
+        families[representative]['multiplicity'] += 1
+    merged = []
+    dominant = 0.0
+    for family in sorted(families.values(), key=lambda r: (r['2theta'], hkl_order((r['h'], r['k'], r['l'])))):
+        if merged and abs(family['2theta'] - merged[-1]['2theta']) < 1e-5:
+            row = merged[-1]
+            intensity = family['intensity']
+            row['intensity'] += intensity
+            row['multiplicity'] += family['multiplicity']
+            if intensity > dominant:
+                dominant = intensity
+                row['h'], row['k'], row['l'] = family['h'], family['k'], family['l']
         else:
-            merged.append({'2theta': angle, 'intensity': intensity, 'd': d,
-                           'h': hkl[0], 'k': hkl[1], 'l': hkl[2], 'multiplicity': 1})
+            merged.append(family)
+            dominant = family['intensity']
     maximum = max((r['intensity'] for r in merged), default=0)
     if maximum <= 0:
         raise ValueError(f'{Path(path).name}: no calculated diffraction peaks')

@@ -1,8 +1,9 @@
 """Run cancellable background work and deliver its callbacks on the Tk thread."""
+import os
 import tkinter as tk
 from contextlib import suppress
 from queue import Empty, Queue
-from threading import Event, Thread
+from threading import Condition, Event, Thread
 
 
 def _bind_tcl(widget, sequence, callback, substitution):
@@ -41,6 +42,9 @@ class CancelToken:
 class TaskRunner:
     """Create, submit and close on the Tk thread. Workers take a CancelToken first."""
 
+    _path_condition = Condition()
+    _busy_paths = set()
+
     def __init__(self, root: tk.Misc):
         self._root = root
         self._tasks = {}
@@ -48,7 +52,48 @@ class TaskRunner:
         self._polling = self._closed = False
         self._unbind_destroy = _bind_tcl(root, '<Destroy>', self._on_destroy, '%W')
 
-    def run(self, fn, *args, on_result=None, on_error=None, on_progress=None, key='default') -> CancelToken:
+    @staticmethod
+    def _path_keys(paths):
+        return {os.path.normcase(os.path.realpath(path)) for path in paths}
+
+    @classmethod
+    def acquire_paths(cls, paths):
+        """Reserve all destinations at once, returning False if any are busy."""
+        paths = cls._path_keys(paths)
+        with cls._path_condition:
+            if cls._busy_paths.intersection(paths):
+                return False
+            cls._busy_paths.update(paths)
+            return True
+
+    @classmethod
+    def wait_and_acquire_paths(cls, paths, cancel_check=None):
+        """Wait for destinations on a worker thread, returning False on cancellation."""
+        return cls._wait_for_keys(cls._path_keys(paths), cancel_check)
+
+    @classmethod
+    def _wait_for_keys(cls, keys, cancel_check):
+        with cls._path_condition:
+            while cls._busy_paths.intersection(keys):
+                if cancel_check and cancel_check():
+                    return False
+                cls._path_condition.wait(0.05 if cancel_check else None)
+            if cancel_check and cancel_check():
+                return False
+            cls._busy_paths.update(keys)
+            return True
+
+    @classmethod
+    def release_paths(cls, paths):
+        cls._release_keys(cls._path_keys(paths))
+
+    @classmethod
+    def _release_keys(cls, keys):
+        with cls._path_condition:
+            cls._busy_paths.difference_update(keys)
+            cls._path_condition.notify_all()
+
+    def run(self, fn, *args, on_result=None, on_error=None, on_progress=None, key='default', paths=()) -> CancelToken:
         """Call fn(token, *args). Progress receives (value, message) and errors receive the exception."""
         if self._closed:
             raise RuntimeError('TaskRunner is closed')
@@ -59,20 +104,39 @@ class TaskRunner:
             events.put(('progress', (value, message)))
 
         token = CancelToken(progress if on_progress is not None else None)
+        cls = type(self)
 
         def work():
+            keys = set()
+            reserved = False
             try:
+                keys = cls._path_keys(paths)
+                if keys:
+                    reserved = cls._wait_for_keys(keys, lambda: token.cancelled)
+                    if not reserved:
+                        return
                 outcome = ('result', (fn(token, *args),))
             except BaseException as error:
                 outcome = ('error', (error,))
+            finally:
+                if reserved:
+                    cls._release_keys(keys)
             if not token.cancelled:
                 events.put(outcome)
 
-        Thread(target=work, name='labstudio-task', daemon=True).start()
+        self._tasks[key] = token, events, {'progress': on_progress, 'result': on_result, 'error': on_error}
+        try:
+            self._schedule()
+            Thread(target=work, name='labstudio-task', daemon=True).start()
+        except BaseException:
+            token.cancel()
+            if previous is None:
+                self.cancel(key)
+            else:
+                self._tasks[key] = previous
+            raise
         if previous is not None:
             previous[0].cancel()
-        self._tasks[key] = token, events, {'progress': on_progress, 'result': on_result, 'error': on_error}
-        self._schedule()
         return token
 
     def _schedule(self):

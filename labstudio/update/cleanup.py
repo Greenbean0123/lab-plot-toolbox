@@ -1,4 +1,4 @@
-"""Remove only successful update transactions for the installed application (adapted from XRD Plotter)."""
+"""Remove successful update transactions and abandoned staging files (adapted from XRD Plotter)."""
 import json
 import re
 import shutil
@@ -68,6 +68,20 @@ def _is_ours(directory, target):
         return False
 
 
+def _cleanup_staged(target):
+    pattern = re.compile(r'\.labstudio-update-[0-9a-f]{32}' + re.escape(target.suffix))
+    cutoff = time.time() - 24 * 60 * 60
+    for stage in target.parent.glob(f'.labstudio-update-*{target.suffix}'):
+        try:
+            if pattern.fullmatch(stage.name):
+                info = stage.lstat()
+                # The copy may preserve a release timestamp older than this transaction.
+                if max(info.st_mtime, info.st_ctime) < cutoff:
+                    remove(stage)
+        except OSError:
+            pass
+
+
 def schedule():
     """Retry while the helper exits; later launches also finish interrupted cleanups."""
     if not getattr(sys, 'frozen', False):
@@ -76,6 +90,7 @@ def schedule():
     def worker():
         try:
             target = updater.installed_target()
+            _cleanup_staged(target)
             # Our own transactions, and those of XRD Plotter's installer after it migrated to this app.
             bases = [updater.data_directory() / 'updates', updater.legacy_xrd_directory() / 'updates']
             for _ in range(15):

@@ -118,6 +118,7 @@ class DataTests(BackendCase):
             pdata.mkdir(parents=True)
             (exp / acqus).write_text('##$NUC1= <1H>\n##$SOLVENT= <CDCl3>\n', encoding='latin-1')
             (pdata / signal).write_bytes(b'\0' * 4)
+            (pdata / 'procs').write_text('##$SI= 1\n', encoding='latin-1')
             (pdata / 'title').write_text('Local title\n', encoding='latin-1')
             if flagged:
                 dataless.add((exp if flagged == 'acqus' else pdata) / flagged)
@@ -168,7 +169,8 @@ class DataTests(BackendCase):
 
         build_mac = module['build_mac']
         with patch.dict(build_mac.__globals__, ROOT=self.tmp, RELEASE=self.tmp / 'release', ARCH='arm64',
-                        pyinstaller=build_app, self_test=self_tested.append, run=run):
+                        pyinstaller=build_app, self_test=lambda executable, variant: self_tested.append((executable, variant)),
+                        run=run):
             build_mac(xrd_compat=True)
         contents = self.tmp / 'dist' / 'XRD Plotter.app' / 'Contents'
         info = plistlib.loads((contents / 'Info.plist').read_bytes())
@@ -183,7 +185,7 @@ class DataTests(BackendCase):
         self.assertEqual(entries[0]['CFBundleTypeExtensions'],
                          ['csv', 'txt', 'dat', 'xy', 'asc', 'cif', 'pdf', 'tif', 'tiff', 'json'])
         self.assertEqual(entries[1]['LSItemContentTypes'], ['public.data', 'public.content', 'public.folder'])
-        self.assertEqual(self_tested, [contents / 'MacOS' / 'XRD Plotter'])
+        self.assertEqual(self_tested, [(contents / 'MacOS' / 'XRD Plotter', 'xrd-compat')])
 
     def test_cocoa_point_and_pasteboard_file_reference_urls(self):
         top = Namespace(winfo_rootx=lambda: -150, winfo_rooty=lambda: 40, winfo_height=lambda: 480)
@@ -292,7 +294,8 @@ class DataTests(BackendCase):
         cases = {
             'refinement.csv': ('2theta,Yobs,Bkg\n20,10,2\n30,8,1\n', 'sample'),
             'continuous.csv': (scan_csv(100), 'sample'),
-            'discrete.csv': (scan_csv(99), 'card'),
+            'short-continuous.csv': (scan_csv(99), 'sample'),
+            'discrete.csv': ('2theta,rel_int\n20,30\n28,90\n42.5,15\n', 'card'),
             'hkl.csv': ('twotheta,intensity,h,k,l\n20,5,1,0,0\n', 'card'),
             'headerless.csv': ('20,4\n30,8\n', 'sample'),
             'counts.csv': ('2theta,Counts\n20,4\n30,8\n', 'sample'),
@@ -301,7 +304,11 @@ class DataTests(BackendCase):
             'data.asc': ('', 'sample'),
             'raw.xy': ('', 'sample'),
             'Phase_REF.xy': ('', 'card'),
-            'powderCard.xy': ('', 'card'),
+            'powder-card.xy': ('', 'card'),
+            'powderCard.xy': ('20 50\n30 100\n', 'card'),
+            'Refined_CuO.xy': ('20 4\n21 8\n', 'sample'),
+            'scan_with_d.csv': ('2theta,intensity,d\n20,4,4.4\n21,8,4.2\n22,5,4.0\n', 'sample'),
+            'sparse-reflections.csv': ('2theta,intensity,d\n20,4,4.4\n23,8,3.9\n37,5,2.4\n', 'card'),
             'ref.PDF': ('', 'card'),
             'structure.cif': ('', 'card'),
             'README.TXT': ('', None),
@@ -314,10 +321,11 @@ class DataTests(BackendCase):
                 self.assertEqual(xrd_core.classify_xrd_file(str(path)), expected)
         self.assertIsNone(xrd_core.classify_xrd_file(self.tmp / 'missing.txt'))
         self.assertIsNone(xrd_core.classify_xrd_file(self.tmp))
-        alias_card = self.tmp / 'aliased.csv'
-        alias_card.write_text('Two_Theta;Intensity;d\n! reflection list\n20;50;4.44\n30;100;2.98\n', encoding='utf-8')
-        self.assertEqual(xrd_core.classify_xrd_file(alias_card), 'card')
-        np.testing.assert_array_equal(xrd_core.read_card(alias_card)['peaks'], [[20, 50], [30, 100]])
+        for spacing in ('d', 'd_spacing'):
+            alias_card = self.tmp / f'aliased-{spacing}.csv'
+            alias_card.write_text(f'Two_Theta;Intensity;{spacing}\n! reflection list\n20;50;4.44\n30;100;2.98\n', encoding='utf-8')
+            self.assertEqual(xrd_core.classify_xrd_file(alias_card), 'card')
+            np.testing.assert_array_equal(xrd_core.read_card(alias_card)['peaks'], [[20, 50], [30, 100]])
 
     def test_reused_figure_matches_fresh_pixels_and_retains_canvas(self):
         sample = xrd_core.read_sample(xrd_sample(self.tmp / 'sample.csv'))
@@ -503,8 +511,9 @@ class TkTests(BackendCase):
 
         ready.touch()
         self.root.close = lambda: None
-        manager.on_installer((process, ready))
+        manager.on_installer((Namespace(poll=lambda: None), ready))
         self.assertTrue(manager.watch_installer())
+        self.assertTrue((folder / 'install-approved').is_file())
         check_status('Restarting to finish the update…', '正在重启以完成更新…')
 
     def test_task_runner_concurrent_results_errors_and_tk_thread_progress(self):
@@ -588,6 +597,55 @@ class TkTests(BackendCase):
         self.root.destroy()
         self.assertTrue(pending.cancelled)
         self.assertFalse(self.after_jobs())
+
+    def test_cross_runner_paths_release_only_when_the_cancelled_writer_exits(self):
+        old, new = self.make_runner(), self.make_runner()
+        started, release, waiting_entered = Event(), Event(), Event()
+        self.addCleanup(release.set)
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / 'same.png'
+            alias = output.parent / '..' / output.parent.name / output.name
+
+            def write_old(token):
+                started.set()
+                if not release.wait(5):
+                    raise TimeoutError()
+                output.write_bytes(b'old')
+
+            def write_new(token):
+                waiting_entered.set()
+                output.write_bytes(b'new')
+
+            old.run(write_old, paths=[output])
+            self.assertTrue(started.wait(5))
+            old.close()
+            self.assertFalse(new.acquire_paths([alias]))
+            cancelled = new.run(write_new, key='cancelled', paths=[alias])
+            cancelled.cancel()
+            done = Event()
+            new.run(write_new, paths=[alias], on_result=lambda _: done.set())
+            self.assertFalse(waiting_entered.wait(.10))
+            release.set()
+            self.wait_until(done.is_set)
+            self.assertEqual(output.read_bytes(), b'new')
+            self.assertTrue(TaskRunner.acquire_paths([output]))
+            TaskRunner.release_paths([output])
+
+    def test_task_runner_start_failure_clears_timer_and_preserves_previous_task(self):
+        runner = self.make_runner()
+        with patch('labstudio.async_tasks.Thread.start', side_effect=RuntimeError('start failed')):
+            with self.assertRaisesRegex(RuntimeError, 'start failed'):
+                runner.run(lambda token: None, paths=['output.png'])
+        self.assertFalse(self.after_jobs())
+        released = Event()
+        self.addCleanup(released.set)
+        old = runner.run(lambda token: released.wait(5))
+        with patch('labstudio.async_tasks.Thread.start', side_effect=RuntimeError('start failed')):
+            with self.assertRaisesRegex(RuntimeError, 'start failed'):
+                runner.run(lambda token: None)
+        self.assertFalse(old.cancelled)
+        released.set()
+        self.wait_until(lambda: not self.after_jobs())
 
     def test_macos_open_document_routes_and_restores_the_previous_handler(self):
         interpreter = self.root.tk
@@ -862,9 +920,11 @@ class TkTests(BackendCase):
         root.status = lambda *args, **kwargs: None
         root.defer_if_hidden = lambda *args: True
         self.context.enter_context(patch.object(root, 'report_callback_exception', side_effect=self.fail))
-        root.prefs.set('xrd_startup_folder', str(tmp))
-        source = xrd_sample(tmp / 'Pattern_20C_run.csv')
-        xrd_sample(tmp / 'Zeta_25C.csv')
+        xrd_folder = tmp / 'xrd'
+        xrd_folder.mkdir()
+        root.prefs.set('xrd_startup_folder', str(xrd_folder))
+        source = xrd_sample(xrd_folder / 'Pattern_20C_run.csv')
+        xrd_sample(xrd_folder / 'Zeta_25C.csv')
         spectrum = tmp / 'absorbance.txt'
         spectrum.write_text('nm,abs\n400,0.3\n500,0.5\n600,1.0\n700,0.9\n', encoding='utf-8')
         pdata = nmr_core.write_demo_bruker(str(tmp / 'bruker' / 'Sample_A' / '1'),
@@ -925,7 +985,7 @@ class TkTests(BackendCase):
         xrd.match = {
             'layer': xrd.layers[0]['id'], 'sample': 'Renamed pattern', 'k': .9,
             'results': [dict(label='Reference', score=.7, lines_found=2, lines=3, explained=.5, shift=.1)],
-            'assignments': [], 'sizes': [],
+            'assignments': [], 'sizes': [], 'signature': xrd._match_signature(),
         }
         xrd.pages.select(3, animate=False)
 

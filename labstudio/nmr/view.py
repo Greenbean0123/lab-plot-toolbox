@@ -1,9 +1,14 @@
 """NMR: stacked Bruker spectra with automatic referencing, coloured assignments and draggable labels."""
 import copy
+import csv
 import json
+import math
 import os
+import re
 import sys
 import tkinter as tk
+import unicodedata
+from io import StringIO
 from pathlib import Path
 from tkinter import ttk, filedialog, messagebox
 
@@ -13,10 +18,132 @@ from matplotlib.transforms import ScaledTranslation
 
 from . import core
 from ..widgets import (ToolLayout, Segmented, Form, PreviewSwitch, EmptyState, section, hint, button_row,
-                       ask_string, figure_canvas, fit_figure, mark_valid, enable_tree_reorder)
-from ..i18n import T, get_language
+                       ask_string, figure_canvas, fit_figure, mark_valid, enable_tree_reorder,
+                       copy_plot_image, write_csv_atomic)
+from ..i18n import EN, T, T_short
 
-KIND_ALL = '全部类型'
+_FLOAT_RE = r'[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?'
+_SEGMENT_RE = re.compile(
+    rf'^\s*({_FLOAT_RE})(?:\s*[–—~]\s*|\s+to\s+|\s+-\s+|-\s*|\s+)({_FLOAT_RE})\s*$',
+    re.IGNORECASE,
+)
+
+
+def normalize_segment_text(text):
+    return unicodedata.normalize('NFKC', text).replace('−', '-')
+
+
+def parse_segment_part(part: str) -> tuple[float, float]:
+    """Parse one ppm segment such as '10–-2', '-10–-50', '5.0 - -1.0', '8.5-0.5'."""
+    match = _SEGMENT_RE.fullmatch(normalize_segment_text(part))
+    if not match:
+        raise ValueError(f'Invalid segment: {part!r}')
+    a, b = float(match.group(1)), float(match.group(2))
+    if not (math.isfinite(a) and math.isfinite(b)) or a == b:
+        raise ValueError(f'Invalid segment bounds: {part!r}')
+    return a, b
+
+
+def _merge_doc(base: dict, loaded: dict) -> dict:
+    if not isinstance(loaded, dict):
+        raise ValueError(T('配置文件格式无效'))
+    merged = copy.deepcopy(base)
+    for k, v in loaded.items():
+        if isinstance(v, dict) and isinstance(merged.get(k), dict) and k in ('margins', 'norm', 'integration'):
+            merged[k] = merged[k] | v
+        else:
+            merged[k] = v
+    return merged
+
+
+def _validate_doc(doc):
+    def check(valid, field):
+        if not valid:
+            raise ValueError(T('配置文件字段 {field} 无效。').format(field=field))
+
+    def numeric(value):
+        return type(value) in (int, float) and math.isfinite(value)
+
+    def mapping(key):
+        value = doc[key]
+        check(isinstance(value, dict), key)
+        return value
+
+    def pair(value, field, *, distinct=False):
+        check(isinstance(value, list) and len(value) == 2 and all(map(numeric, value)), field)
+        check(not distinct or value[0] != value[1], field)
+
+    def records(rows, name, text=(), numbers=(), optional_numbers=()):
+        check(isinstance(rows, list), name)
+        for index, row in enumerate(rows):
+            field = f'{name}[{index}]'
+            check(isinstance(row, dict), field)
+            for key in text:
+                check(isinstance(row.get(key), str), f'{field}.{key}')
+            for key in numbers:
+                check(numeric(row.get(key)), f'{field}.{key}')
+            for key in optional_numbers:
+                if row.get(key) is not None:
+                    check(numeric(row[key]), f'{field}.{key}')
+        return rows
+
+    margins, norm, integ = (mapping(key) for key in ('margins', 'norm', 'integration'))
+    check(all(numeric(margins[k]) for k in ('l', 'r', 'b', 't'))
+          and 0 <= margins['l'] < margins['r'] <= 1 and 0 <= margins['b'] < margins['t'] <= 1, 'margins')
+    check((norm['ppm'] is None or numeric(norm['ppm'])) and numeric(norm['width'])
+          and norm['width'] > 0 and norm['mode'] in ('max', 'common', 'peak'), 'norm')
+    check(all(numeric(integ[k]) and integ[k] > 0 for k in ('ref_value', 'ref_nuclei'))
+          and type(integ['decimals']) is int and 0 <= integ['decimals'] <= 6 and integ['mode'] in ('H', 'mmol'),
+          'integration')
+    pair(doc['figsize'], 'figsize')
+    check(all(v > 0 for v in doc['figsize']), 'figsize')
+    for key in ('fs', 'lw', 'step', 'clip', 'max_mag', 'struct_frac'):
+        check(numeric(doc[key]) and doc[key] > 0, key)
+    check(doc['struct_frac'] < 1, 'struct_frac')
+    for key in ('headroom', 'seg_gap', 'struct_gap', 'name_y'):
+        check(numeric(doc[key]) and (key == 'name_y' or doc[key] >= 0), key)
+    for key in ('name', 'font', 'title', 'panel', 'struct_panel', 'xlabel', 'footnote'):
+        check(isinstance(doc[key], str), key)
+    for key in ('signed', 'color_names'):
+        check(isinstance(doc[key], bool), key)
+    check(isinstance(doc['segments'], list), 'segments')
+    for segment in doc['segments']:
+        pair(segment, 'segments', distinct=True)
+    for key, ticks in mapping('xticks').items():
+        check(isinstance(ticks, str) and all(math.isfinite(float(v)) for v in ticks.replace(',', ' ').split()), f'xticks.{key}')
+    for offset in mapping('offsets').values():
+        pair(offset, 'offsets')
+    for style in mapping('styles').values():
+        check(isinstance(style, dict), 'styles')
+        if 'size' in style:
+            check(numeric(style['size']) and style['size'] > 0, 'styles.size')
+    for row in records(doc['seg_headers'], 'seg_headers', ('text',), ('segment',)):
+        check(type(row['segment']) is int and row['segment'] >= 0, 'seg_headers.segment')
+    for trace in records(doc['traces'], 'traces',
+                         ('id', 'path', 'label', 'kind', 'nuc', 'color', 'ref_note'),
+                         ('shift', 'scale', 'dy', 'auto_shift')):
+        check(all(isinstance(trace.get(k), bool) for k in ('visible', 'flip', 'auto_flip'))
+              and trace['scale'] > 0, 'traces')
+        if trace.get('range') is not None:
+            pair(trace['range'], 'traces.range', distinct=True)
+    records(doc['assignments'], 'assignments', ('id', 'label', 'color'), ('hi', 'lo', 'sigma'))
+    records(doc['peaks'], 'peaks', ('id', 'label', 'color'), ('ppm', 'sigma'), ('search', 'resolve'))
+    records(doc['structures'], 'structures', ('smiles',))
+    records(integ['ranges'], 'integration.ranges', ('id',), ('hi', 'lo'), ('center', 'J', 'J2', 'nuclei'))
+    for row in integ['ranges']:
+        check(row['hi'] != row['lo'] and row.get('nuclei', 1) > 0
+              and isinstance(row.get('mult') or '', str), 'integration.ranges')
+
+
+def _scan_with_cancel(token, folder):
+    try:
+        return core.scan(folder, cancel_check=lambda: token.cancelled)
+    except TypeError:
+        return core.scan(folder)
+
+KIND_ALL = 'ALL'
+KIND_ALL_TEXT = '全部类型'
+KIND_CLOUD_TEXT = '云端'
 COLOR_NAMES = list(core.PALETTE)
 NMR_PRESETS = list(core.PALETTE.items())
 NORM_TEXT = [('max', '每段按自身最大值'), ('common', '所有谱线共用一个比例'), ('peak', '按指定峰（如内标）')]
@@ -54,12 +181,14 @@ class NMRView(ttk.Frame):
         self._loading = False
         self.mode, self.drag, self.selected_label = 'move', None, None
         self.trace_widgets, self.fig_widgets = {}, {}
+        self.mark_widgets, self.range_widgets, self.integ_widgets = {'a': {}, 'p': {}}, {}, {}
         self._trace_controls, self._mark_controls, self._range_controls, self._norm_peak_controls = [], {}, [], []
         layout = ToolLayout(self, self.theme, T('NMR 谱图'),
                             T('读取 Bruker 数据并自动定标（1H、13C、DEPT、77Se 等）；在预览中拖动标签和谱线，导出出版级叠图'))
         layout.action(T('打开配置…'), self.load_doc)
         layout.action(T('保存配置…'), self.save_doc)
         layout.action(T('导出图片…'), self.export_figure, accent=True)
+        layout.action(T('复制图片'), self.copy_image)
         self.layout = layout
         pages = self.pages = Segmented(layout.controls, self.theme)
         pages.pack(fill='both', expand=True)
@@ -106,8 +235,8 @@ class NMRView(ttk.Frame):
         button_row(body, [(T('浏览…'), self.browse), (T('扫描'), self.scan_async)], pady=(8, 0))
         row = ttk.Frame(body)
         row.pack(fill='x', pady=(self.theme.d(8), self.theme.d(4)))
-        self.kind = tk.StringVar(self, value=T(KIND_ALL))
-        self.kind_box = ttk.Combobox(row, textvariable=self.kind, state='readonly', width=11)
+        self.kind = tk.StringVar(self, value=T(KIND_ALL_TEXT))
+        self.kind_box = ttk.Combobox(row, textvariable=self.kind, values=[T(KIND_ALL_TEXT)], state='readonly', width=11)
         self.kind_box.pack(side='left')
         self.kind_box.bind('<<ComboboxSelected>>', lambda e: self.fill_items())
         self.search = tk.StringVar(self, value='')
@@ -176,8 +305,7 @@ class NMRView(ttk.Frame):
     def _apply_scan_results(self, folder, items):
         self.items = items
         self.app.prefs.set('nmr_folder', folder)
-        kinds = sorted({i['kind'] for i in self.items}, key=lambda k: (k == 'offline', k))
-        self.kind_box.configure(values=[T(KIND_ALL)] + [T('云端') if k == 'offline' else k for k in kinds])
+        self.refresh_kind_choices()
         offline = sum(i['kind'] == 'offline' for i in self.items)
         msg = T('找到 {n} 个一维实验').format(n=len(self.items) - offline)
         if offline:
@@ -216,7 +344,7 @@ class NMRView(ttk.Frame):
             self.scan()
             return
         self.app.status(T('正在扫描…'), 'busy', timeout=None)
-        runner.run(lambda token, f: core.scan(f), folder, key='nmr_scan',
+        runner.run(_scan_with_cancel, folder, key='nmr_scan',
                    on_result=lambda items: self._apply_scan_results(folder, items),
                    on_error=lambda err: self.app.status(str(err), 'error'))
 
@@ -248,11 +376,30 @@ class NMRView(ttk.Frame):
             self.scan_async()
         return True
 
+    def refresh_kind_choices(self):
+        kinds = sorted({item['kind'] for item in self.items}, key=lambda key: (key == 'offline', key))
+        self.kind_box.configure(values=[T(KIND_ALL_TEXT)] + [T(KIND_CLOUD_TEXT) if key == 'offline' else key for key in kinds])
+
+    def kind_key(self):
+        kind = self.kind.get()
+        if not kind or kind in (KIND_ALL_TEXT, EN[KIND_ALL_TEXT]):
+            return KIND_ALL
+        if kind in (KIND_CLOUD_TEXT, EN[KIND_CLOUD_TEXT]):
+            return 'offline'
+        return kind
+
+    def set_kind_key(self, key):
+        if not key or key in (KIND_ALL, KIND_ALL_TEXT, EN[KIND_ALL_TEXT]):
+            self.kind.set(T(KIND_ALL_TEXT))
+        elif key in ('offline', KIND_CLOUD_TEXT, EN[KIND_CLOUD_TEXT]):
+            self.kind.set(T(KIND_CLOUD_TEXT))
+        else:
+            self.kind.set(key)
+
     def fill_items(self):
         tree = self.items_tree
         tree.delete(*tree.get_children())
-        kind, q = self.kind.get(), self.search.get().strip().lower()
-        kind = KIND_ALL if kind == T(KIND_ALL) else ('offline' if kind == T('云端') else kind)
+        kind, q = self.kind_key(), self.search.get().strip().lower()
         groups = {}
         for i, it in enumerate(self.items):
             if (kind == KIND_ALL and it['kind'] != 'offline') or it['kind'] == kind:
@@ -307,8 +454,11 @@ class NMRView(ttk.Frame):
             sel = self.tree.selection()
             select = self.tree.index(sel[0]) if sel else None
         self.tree.delete(*self.tree.get_children())
+        self._active_row_images = []
         for i, t in enumerate(self.doc['traces']):
-            self.tree.insert('', 'end', iid=str(i), image=self.theme.color_chip(core.hexc(t['color']), faded=not t['visible']),
+            chip = self.theme.color_chip(core.hexc(t['color']), faded=not t['visible'])
+            self._active_row_images.append(chip)
+            self.tree.insert('', 'end', iid=str(i), image=chip,
                              values=('●' if t['visible'] else '○', t['label'], t['kind']))
         if select is not None and 0 <= select < len(self.doc['traces']):
             self.tree.selection_set(str(select))
@@ -349,25 +499,37 @@ class NMRView(ttk.Frame):
         if self._loading or t is None:
             return
         ok = True
+        parsed = {}
         for k in ('shift', 'scale', 'dy'):
             raw = self.tv[k].get().strip()
             if raw:
                 try:
-                    t[k] = float(raw)
+                    val = float(raw)
+                    if not math.isfinite(val) or (k == 'scale' and val <= 0):
+                        raise ValueError('invalid trace value')
+                    parsed[k] = val
                     mark_valid(self.trace_widgets.get(k), True)
                 except ValueError:
                     mark_valid(self.trace_widgets.get(k), False)
                     ok = False
+            else:
+                mark_valid(self.trace_widgets.get(k), True)
         if not ok:
             return
+        for k, val in parsed.items():
+            t[k] = val
         if self.tv['color'].get().strip():
             t['color'] = self.tv['color'].get().strip()
         t['flip'] = bool(self.tflip.get())
         self.commit()
         i = self.doc['traces'].index(t)
-        self.tree.item(str(i), image=self.theme.color_chip(core.hexc(t['color']), faded=not t['visible']))
+        chip = self.theme.color_chip(core.hexc(t['color']), faded=not t['visible'])
+        self.tree.item(str(i), image=chip)
+        self._active_row_images[i] = chip
 
     def tree_click(self, event):
+        if getattr(self.tree, '_reorder_dragged', False):
+            return
         row = self.tree.identify_row(event.y)
         if row and self.tree.exists(row) and self.tree.identify_column(event.x) == '#1':
             idx = int(row)
@@ -425,11 +587,16 @@ class NMRView(ttk.Frame):
         form = Form(body, self.theme, label_width=10)
         self.av = {k: tk.StringVar(self) for k in ('label', 'hi', 'lo', 'color', 'sigma')}
         self.ab = {k: tk.BooleanVar(self, value=True) for k in ('header', 'show_range')}
+        a_label = form.entry(T('标签'), self.av['label'])
+        a_range = form.pair(T('范围 (ppm)'), self.av['hi'], self.av['lo'])
+        a_color = form.color(T('颜色'), self.av['color'], T('颜色'), presets=NMR_PRESETS, resolver=core.hexc)
+        a_sigma = form.entry(T('阈值 (σ)'), self.av['sigma'])
+        self.mark_widgets['a'] = {'hi': a_range.entries[0], 'lo': a_range.entries[1], 'sigma': a_sigma}
         self._mark_controls['a'] = [
-            form.entry(T('标签'), self.av['label']),
-            form.pair(T('范围 (ppm)'), self.av['hi'], self.av['lo']),
-            form.color(T('颜色'), self.av['color'], T('颜色'), presets=NMR_PRESETS, resolver=core.hexc),
-            form.entry(T('阈值 (σ)'), self.av['sigma']),
+            a_label,
+            a_range,
+            a_color,
+            a_sigma,
             form.check(T('顶部显示标签'), self.ab['header'], lambda: self.mark_form_changed('a')),
             form.check(T('标签下显示范围'), self.ab['show_range'], lambda: self.mark_form_changed('a')),
         ]
@@ -445,12 +612,12 @@ class NMRView(ttk.Frame):
         button_row(body, [(T('添加'), self.add_peak), (T('删除'), lambda: self.delete_mark('p'))], pady=(8, 0))
         form = Form(body, self.theme, label_width=10)
         self.pv = {k: tk.StringVar(self) for k in ('label', 'ppm', 'color', 'sigma')}
-        self._mark_controls['p'] = [
-            form.entry(T('字母'), self.pv['label']),
-            form.entry('ppm', self.pv['ppm']),
-            form.color(T('颜色'), self.pv['color'], T('颜色'), presets=NMR_PRESETS, resolver=core.hexc),
-            form.entry(T('阈值 (σ)'), self.pv['sigma']),
-        ]
+        p_label = form.entry(T('字母'), self.pv['label'])
+        p_ppm = form.entry('ppm', self.pv['ppm'])
+        p_color = form.color(T('颜色'), self.pv['color'], T('颜色'), presets=NMR_PRESETS, resolver=core.hexc)
+        p_sigma = form.entry(T('阈值 (σ)'), self.pv['sigma'])
+        self.mark_widgets['p'] = {'ppm': p_ppm, 'sigma': p_sigma}
+        self._mark_controls['p'] = [p_label, p_ppm, p_color, p_sigma]
         for v in self.pv.values():
             v.trace_add('write', lambda *_: self.mark_form_changed('p'))
         self.load_mark_form('p')
@@ -541,6 +708,8 @@ class NMRView(ttk.Frame):
             elif self.stree is not None:
                 for k in self.sv:
                     self.sv[k].set('' if m is None else str(m.get(k, '')))
+            for w in self.mark_widgets.get(which, {}).values():
+                mark_valid(w, True)
         finally:
             self._loading = False
 
@@ -548,18 +717,47 @@ class NMRView(ttk.Frame):
         m = self.current_mark(which)
         if self._loading or m is None:
             return
-        try:
-            if which == 'a':
-                m.update(label=self.av['label'].get(), hi=float(self.av['hi'].get()), lo=float(self.av['lo'].get()),
-                         color=self.av['color'].get().strip() or 'blue', sigma=float(self.av['sigma'].get() or 6),
-                         header=bool(self.ab['header'].get()), show_range=bool(self.ab['show_range'].get()))
-            elif which == 'p':
-                m.update(label=self.pv['label'].get(), ppm=float(self.pv['ppm'].get()),
-                         color=self.pv['color'].get().strip() or 'sky', sigma=float(self.pv['sigma'].get() or 10))
-            else:
-                m.update({k: v.get() for k, v in self.sv.items()})
-        except ValueError:
-            return
+        if which == 'a':
+            widgets = self.mark_widgets.get('a', {})
+            ok = True
+            vals = {}
+            for key, default in (('hi', None), ('lo', None), ('sigma', 6.0)):
+                raw = self.av[key].get().strip()
+                try:
+                    val = default if (not raw and default is not None) else float(raw)
+                    if not math.isfinite(val) or (key == 'sigma' and val < 0):
+                        raise ValueError('invalid mark value')
+                    vals[key] = val
+                    mark_valid(widgets.get(key), True)
+                except ValueError:
+                    mark_valid(widgets.get(key), False)
+                    ok = False
+            if not ok:
+                return
+            m.update(label=self.av['label'].get(), hi=vals['hi'], lo=vals['lo'],
+                     color=self.av['color'].get().strip() or 'blue', sigma=vals['sigma'],
+                     header=bool(self.ab['header'].get()), show_range=bool(self.ab['show_range'].get()))
+        elif which == 'p':
+            widgets = self.mark_widgets.get('p', {})
+            ok = True
+            vals = {}
+            for key, default in (('ppm', None), ('sigma', 10.0)):
+                raw = self.pv[key].get().strip()
+                try:
+                    val = default if (not raw and default is not None) else float(raw)
+                    if not math.isfinite(val) or (key == 'sigma' and val < 0):
+                        raise ValueError('invalid mark value')
+                    vals[key] = val
+                    mark_valid(widgets.get(key), True)
+                except ValueError:
+                    mark_valid(widgets.get(key), False)
+                    ok = False
+            if not ok:
+                return
+            m.update(label=self.pv['label'].get(), ppm=vals['ppm'],
+                     color=self.pv['color'].get().strip() or 'sky', sigma=vals['sigma'])
+        else:
+            m.update({k: v.get() for k, v in self.sv.items()})
         tree, i = self.mark_tree(which), self.mark_list(which).index(m)
         self.refresh_row(which, tree, i, m)
         self.commit()
@@ -648,10 +846,10 @@ class NMRView(ttk.Frame):
                           (T('删除'), self.delete_ranges), (T('清空'), self.clear_ranges)], pady=(8, 0))
         form = Form(body, self.theme, label_width=11)
         self.rv = {'hi': tk.StringVar(self), 'lo': tk.StringVar(self), 'nuclei': tk.StringVar(self)}
-        self._range_controls = [
-            form.pair(T('范围 (ppm)'), self.rv['hi'], self.rv['lo']),
-            form.entry(T('该信号的核数'), self.rv['nuclei']),
-        ]
+        r_pair = form.pair(T('范围 (ppm)'), self.rv['hi'], self.rv['lo'])
+        r_nuclei = form.entry(T('该信号的核数'), self.rv['nuclei'])
+        self.range_widgets = {'hi': r_pair.entries[0], 'lo': r_pair.entries[1], 'nuclei': r_nuclei}
+        self._range_controls = [r_pair, r_nuclei]
         for v in self.rv.values():
             v.trace_add('write', lambda *_: self.range_form_changed())
         self.load_range_form()
@@ -661,9 +859,11 @@ class NMRView(ttk.Frame):
         self.int_mode.trace_add('write', lambda *_: self.integ_settings_changed())
         form.choice(T('换算方式'), self.int_mode, [('H', '核数（参考信号 = 给定 H 数）'), ('mmol', '物质的量（内标 mmol）')])
         self.iv = {k: tk.StringVar(self) for k in ('ref_value', 'ref_nuclei', 'decimals')}
-        form.entry(T('参考值'), self.iv['ref_value'])
-        form.entry(T('内标信号核数'), self.iv['ref_nuclei'])
-        form.entry(T('小数位'), self.iv['decimals'])
+        self.integ_widgets = {
+            'ref_value': form.entry(T('参考值'), self.iv['ref_value']),
+            'ref_nuclei': form.entry(T('内标信号核数'), self.iv['ref_nuclei']),
+            'decimals': form.entry(T('小数位'), self.iv['decimals']),
+        }
         self.ib = {k: tk.BooleanVar(self, value=False) for k in ('show_values', 'show_curves')}
         form.check(T('在图上显示积分值'), self.ib['show_values'], self.integ_settings_changed)
         form.check(T('显示积分曲线'), self.ib['show_curves'], self.integ_settings_changed)
@@ -728,7 +928,10 @@ class NMRView(ttk.Frame):
         dec = int(integ.get('decimals', 2))
         for i, r in enumerate(integ['ranges']):
             ref = ' ★' if r['id'] == integ.get('ref') else ''
-            mult = (r.get('mult') or '') + (f" {r['J']:g} Hz" if r.get('J') else '') + (' ⚠' if r.get('solvent') else '')
+            j_txt = ''
+            if r.get('J'):
+                j_txt = f" {r['J']:g}, {r['J2']:g} Hz" if r.get('J2') else f" {r['J']:g} Hz"
+            mult = (r.get('mult') or '') + j_txt + (' ⚠' if r.get('solvent') else '')
             self.itree.insert('', 'end', iid=str(i), values=(f"{r['hi']:.3f} – {r['lo']:.3f}{ref}", mult,
                               '' if areas is None else f'{areas[i]:.4g}',
                               '' if values is None or values[i] is None else f'{values[i]:.{dec}f}'))
@@ -776,13 +979,18 @@ class NMRView(ttk.Frame):
 
     def add_range(self, hi, lo):
         tr = self.int_current()
-        mult, j = '', None
+        mult, j, j2 = '', None, None
         if tr is not None:
             ppm, d, sig, sf = core.spectrum(tr['path'], tr['shift'], tr['flip'])
-            mult, j = core.multiplicity(core.pick_peaks(ppm, d, sig, sf, window=(hi, lo)), sf)
+            mult, j = core.multiplicity(core.pick_peaks(ppm, d, sig, sf, window=(hi, lo)), sf, include_secondary=True)
+            if mult == 'dd':
+                j, j2 = j
         integ = self.integ()
-        integ['ranges'].append({'id': os.urandom(3).hex(), 'hi': hi, 'lo': lo, 'mult': mult, 'J': j and round(j, 1),
-                                'nuclei': 1.0, 'solvent': False})
+        entry = {'id': os.urandom(3).hex(), 'hi': hi, 'lo': lo, 'mult': mult, 'J': j and round(j, 1),
+                 'nuclei': 1.0, 'solvent': False}
+        if j2 is not None:
+            entry['J2'] = round(j2, 1)
+        integ['ranges'].append(entry)
         integ['ranges'].sort(key=lambda r: -(r['hi'] + r['lo']))
         if integ.get('ref') is None:
             integ['ref'] = integ['ranges'][0]['id']
@@ -802,6 +1010,7 @@ class NMRView(ttk.Frame):
             r = sel[0] if len(sel) == 1 else None
             for k in self.rv:
                 self.rv[k].set('' if r is None else f'{r[k]:g}')
+                mark_valid(self.range_widgets.get(k), True)
         finally:
             self._loading = False
 
@@ -809,11 +1018,26 @@ class NMRView(ttk.Frame):
         sel = self.selected_ranges()
         if self._loading or len(sel) != 1:
             return
-        try:
-            hi, lo, n = float(self.rv['hi'].get()), float(self.rv['lo'].get()), float(self.rv['nuclei'].get() or 1)
-        except ValueError:
+        ok = True
+        vals = {}
+        for key, default in (('hi', None), ('lo', None), ('nuclei', 1.0)):
+            raw = self.rv[key].get().strip()
+            try:
+                val = default if (not raw and default is not None) else float(raw)
+                if not math.isfinite(val) or (key == 'nuclei' and val <= 0):
+                    raise ValueError('invalid range value')
+                vals[key] = val
+                mark_valid(self.range_widgets.get(key), True)
+            except ValueError:
+                mark_valid(self.range_widgets.get(key), False)
+                ok = False
+        if ok and vals['hi'] == vals['lo']:
+            mark_valid(self.range_widgets.get('hi'), False)
+            mark_valid(self.range_widgets.get('lo'), False)
+            ok = False
+        if not ok:
             return
-        sel[0].update(hi=max(hi, lo), lo=min(hi, lo), nuclei=n)
+        sel[0].update(hi=max(vals['hi'], vals['lo']), lo=min(vals['hi'], vals['lo']), nuclei=vals['nuclei'])
         self.commit()
         self.after_idle(self.refresh_integration)
 
@@ -831,7 +1055,7 @@ class NMRView(ttk.Frame):
             return
         integ = self.integ()
         keep = sel[0]
-        keep.update(hi=max(r['hi'] for r in sel), lo=min(r['lo'] for r in sel), mult='m', J=None,
+        keep.update(hi=max(r['hi'] for r in sel), lo=min(r['lo'] for r in sel), mult='m', J=None, J2=None,
                     solvent=any(r.get('solvent') for r in sel))
         ids = {r['id'] for r in sel[1:]}
         if integ.get('ref') in ids:
@@ -861,12 +1085,34 @@ class NMRView(ttk.Frame):
         if self._loading:
             return
         integ = self.integ()
+        ok = True
+        vals = {}
+        for key, default in (('ref_value', 1.0), ('ref_nuclei', 1.0)):
+            raw = self.iv[key].get().strip()
+            try:
+                val = default if not raw else float(raw)
+                if not math.isfinite(val) or val <= 0:
+                    raise ValueError('invalid integration setting')
+                vals[key] = val
+                mark_valid(self.integ_widgets.get(key), True)
+            except ValueError:
+                mark_valid(self.integ_widgets.get(key), False)
+                ok = False
         try:
-            integ['ref_value'] = float(self.iv['ref_value'].get() or 1)
-            integ['ref_nuclei'] = float(self.iv['ref_nuclei'].get() or 1)
-            integ['decimals'] = max(0, min(6, int(self.iv['decimals'].get() or 2)))
+            raw_dec = self.iv['decimals'].get().strip()
+            dec = 2 if not raw_dec else int(raw_dec)
+            if not 0 <= dec <= 6:
+                raise ValueError('invalid decimals')
+            vals['decimals'] = dec
+            mark_valid(self.integ_widgets.get('decimals'), True)
         except ValueError:
+            mark_valid(self.integ_widgets.get('decimals'), False)
+            ok = False
+        if not ok:
             return
+        integ['ref_value'] = vals['ref_value']
+        integ['ref_nuclei'] = vals['ref_nuclei']
+        integ['decimals'] = vals['decimals']
         integ['mode'] = self.int_mode.get()
         for k in self.ib:
             integ[k] = bool(self.ib[k].get())
@@ -884,20 +1130,32 @@ class NMRView(ttk.Frame):
             path = filedialog.asksaveasfilename(title=T('导出积分表'), defaultextension='.csv', filetypes=[('CSV', '*.csv')])
         if not path:
             return None
-        import csv
         unit = 'mmol' if integ['mode'] == 'mmol' else 'nuclei'
-        with open(path, 'w', encoding='utf-8-sig', newline='') as f:
-            w = csv.writer(f)
-            w.writerow(['Trace', 'Spectrum folder', 'Range high (ppm)', 'Range low (ppm)', 'Centre (ppm)', 'Multiplicity',
-                        'J (Hz)', 'Nuclei', 'Reference', 'Area', f'Value ({unit})', 'Contains solvent'])
-            for tr in self.doc['traces']:
-                ranges, areas, values = core.trace_integrals(self.doc, tr)
-                for r, a, v in zip(ranges, areas, values):
-                    w.writerow([tr['label'], tr['path'], r['hi'], r['lo'], r.get('center', (r['hi'] + r['lo']) / 2),
-                                r.get('mult', ''), r.get('J') or '', r.get('nuclei', 1), 'yes' if r['id'] == integ.get('ref') else '',
-                                f'{a:.6g}', '' if v is None else f'{v:.6g}', 'yes' if r.get('solvent') else ''])
+        try:
+            with StringIO(newline='') as f:
+                w = csv.writer(f)
+                w.writerow(['Trace', 'Spectrum folder', 'Range high (ppm)', 'Range low (ppm)', 'Centre (ppm)', 'Multiplicity',
+                            'J (Hz)', 'Nuclei', 'Reference', 'Area', f'Value ({unit})', 'Contains solvent'])
+                for tr in self.doc['traces']:
+                    ranges, areas, values = core.trace_integrals(self.doc, tr)
+                    for r, a, v in zip(ranges, areas, values):
+                        j_cell = f"{r['J']:g}, {r['J2']:g}" if (r.get('J') and r.get('J2')) else (r.get('J') or '')
+                        w.writerow([tr['label'], tr['path'], r['hi'], r['lo'], r.get('center', (r['hi'] + r['lo']) / 2),
+                                    r.get('mult', ''), j_cell, r.get('nuclei', 1), 'yes' if r['id'] == integ.get('ref') else '',
+                                    f'{a:.6g}', '' if v is None else f'{v:.6g}', 'yes' if r.get('solvent') else ''])
+                write_csv_atomic(path, f.getvalue())
+        except Exception as exc:
+            messagebox.showerror(T('导出失败'), str(exc))
+            return None
         self.app.status(T('已保存积分表：{path}').format(path=path), 'ok')
         return path
+
+    def populate_peaks(self):
+        peaks = self.peak_list
+        top = max([p['height'] for p in peaks] or [1])
+        self.pktree.delete(*self.pktree.get_children())
+        for i, p in enumerate(peaks):
+            self.pktree.insert('', 'end', iid=str(i), values=(f"{p['ppm']:.4f}", f"{p['snr']:.0f}", f"{p['height'] / top * 100:.1f} %"))
 
     def find_peaks(self):
         got = self.picking_input()
@@ -909,10 +1167,7 @@ class NMRView(ttk.Frame):
             peaks += core.pick_peaks(ppm, d, sig, sf, thr, ratio, window=win)
         peaks.sort(key=lambda p: -p['ppm'])
         self.peak_list = peaks
-        top = max([p['height'] for p in peaks] or [1])
-        self.pktree.delete(*self.pktree.get_children())
-        for i, p in enumerate(peaks):
-            self.pktree.insert('', 'end', iid=str(i), values=(f"{p['ppm']:.4f}", f"{p['snr']:.0f}", f"{p['height'] / top * 100:.1f} %"))
+        self.populate_peaks()
         self.app.status(T('找到 {n} 个峰').format(n=len(peaks)), 'ok')
 
     def chosen_peaks(self):
@@ -997,14 +1252,21 @@ class NMRView(ttk.Frame):
         hint(body, T('单栏约 3.3 英寸，双栏约 7 英寸。边界是占整张图的比例（0–1）。'))
         self.sync_figure_form()
 
+    def segment_form_values(self):
+        d = self.doc
+        headers = {h['segment']: h['text'].replace('\n', ' / ') for h in d['seg_headers']}
+        ticks = [d['xticks'].get(str(k), '') for k in range(len(d['segments']))]
+        heads = [headers.get(k, '') for k in range(len(d['segments']))]
+        return (' | '.join(ticks) if any(ticks) else '', ' | '.join(heads) if any(heads) else '')
+
     def sync_figure_form(self):
         d, fv = self.doc, self.fv
         self._loading = True
         try:
             fv['segments'].set(', '.join(f'{a:g}–{b:g}' for a, b in d['segments']))
-            fv['xticks'].set(' | '.join(d['xticks'].get(str(k), '') for k in range(len(d['segments']))).strip(' |'))
-            heads = {h['segment']: h['text'] for h in d['seg_headers']}
-            fv['seg_headers'].set(' | '.join(heads.get(k, '').replace('\n', ' / ') for k in range(len(d['segments']))).strip(' |'))
+            ticks, heads = self.segment_form_values()
+            fv['xticks'].set(ticks)
+            fv['seg_headers'].set(heads)
             for k in ('step', 'lw', 'clip', 'max_mag', 'name_y', 'headroom', 'fs', 'struct_frac'):
                 if k in fv:
                     fv[k].set(f'{d[k]:g}')
@@ -1034,18 +1296,30 @@ class NMRView(ttk.Frame):
         d, fv = self.doc, self.fv
         ok = True
         segs = []
-        try:
-            for part in fv['segments'].get().replace('—', '–').split(','):
-                part = part.strip()
-                if not part:
-                    continue
-                a, b = [float(x) for x in part.replace('–', ' ').replace(' -', ' ').replace(' to ', ' ').split()[:2]]
-                segs.append([max(a, b), min(a, b)])
-            mark_valid(self.fig_widgets.get('segments'), True)
-        except (ValueError, IndexError):
+        raw_segments = normalize_segment_text(fv['segments'].get()).strip()
+        if raw_segments:
+            try:
+                for part in raw_segments.split(','):
+                    part = part.strip()
+                    if not part:
+                        raise ValueError('empty segment')
+                    a, b = parse_segment_part(part)
+                    segs.append([max(a, b), min(a, b)])
+                if not segs:
+                    raise ValueError('no segments')
+                mark_valid(self.fig_widgets.get('segments'), True)
+            except ValueError:
+                mark_valid(self.fig_widgets.get('segments'), False)
+                ok = False
+        elif d['segments'] or d['traces']:
             mark_valid(self.fig_widgets.get('segments'), False)
             ok = False
+        else:
+            mark_valid(self.fig_widgets.get('segments'), True)
+
         nums = {}
+        positive_keys = {'w', 'h', 'lw', 'fs', 'step', 'clip', 'max_mag'}
+        nonneg_keys = {'headroom'}
         num_keys = ['step', 'lw', 'clip', 'max_mag', 'name_y', 'headroom', 'fs', 'w', 'h', 'ml', 'mr', 'mb', 'mt']
         if 'struct_frac' in fv:
             num_keys.append('struct_frac')
@@ -1053,30 +1327,80 @@ class NMRView(ttk.Frame):
             raw = fv[k].get().strip()
             if raw:
                 try:
-                    nums[k] = float(raw)
+                    val = float(raw)
+                    if not math.isfinite(val):
+                        raise ValueError('non-finite')
+                    if k in positive_keys and val <= 0:
+                        raise ValueError('must be positive')
+                    if k in nonneg_keys and val < 0:
+                        raise ValueError('must be non-negative')
+                    if k == 'struct_frac' and not (0 < val < 1):
+                        raise ValueError('struct_frac out of range')
+                    if k in ('ml', 'mr', 'mb', 'mt') and not (0 <= val <= 1):
+                        raise ValueError('margin out of range')
+                    nums[k] = val
                     mark_valid(self.fig_widgets.get(k), True)
                 except ValueError:
                     mark_valid(self.fig_widgets.get(k), False)
                     ok = False
+            else:
+                mark_valid(self.fig_widgets.get(k), True)
+
+        ml = nums.get('ml', d['margins']['l'])
+        mr = nums.get('mr', d['margins']['r'])
+        if not (0 <= ml < mr <= 1):
+            mark_valid(self.fig_widgets.get('ml'), False)
+            mark_valid(self.fig_widgets.get('mr'), False)
+            ok = False
+        mb = nums.get('mb', d['margins']['b'])
+        mt = nums.get('mt', d['margins']['t'])
+        if not (0 <= mb < mt <= 1):
+            mark_valid(self.fig_widgets.get('mb'), False)
+            mark_valid(self.fig_widgets.get('mt'), False)
+            ok = False
+
+        raw_dpi = fv['dpi'].get().strip()
+        if raw_dpi:
+            try:
+                dpi_val = float(raw_dpi)
+                if not math.isfinite(dpi_val) or dpi_val <= 0:
+                    raise ValueError('invalid dpi')
+                mark_valid(self.fig_widgets.get('dpi'), True)
+            except ValueError:
+                mark_valid(self.fig_widgets.get('dpi'), False)
+                ok = False
+        else:
+            mark_valid(self.fig_widgets.get('dpi'), True)
+
         try:
-            norm_ppm = float(fv['norm_ppm'].get()) if fv['norm_ppm'].get().strip() else None
+            raw_norm_ppm = fv['norm_ppm'].get().strip()
+            norm_ppm = float(raw_norm_ppm) if raw_norm_ppm else None
+            if norm_ppm is not None and not math.isfinite(norm_ppm):
+                raise ValueError('non-finite norm_ppm')
             mark_valid(self.fig_widgets.get('norm_ppm'), True)
         except ValueError:
             mark_valid(self.fig_widgets.get('norm_ppm'), False)
             ok = False
         try:
-            norm_width = float(fv['norm_width'].get() or 2)
+            raw_nw = fv['norm_width'].get().strip()
+            norm_width = float(raw_nw) if raw_nw else 2.0
+            if not math.isfinite(norm_width) or norm_width <= 0:
+                raise ValueError('invalid norm_width')
             mark_valid(self.fig_widgets.get('norm_width'), True)
         except ValueError:
             mark_valid(self.fig_widgets.get('norm_width'), False)
             ok = False
         if not ok:
             return
+        ticks, heads = self.segment_form_values()
         if segs:
             d['segments'] = segs
-        d['xticks'] = {str(k): s.strip() for k, s in enumerate(fv['xticks'].get().split('|')) if s.strip()}
-        d['seg_headers'] = [{'segment': k, 'text': s.strip().replace(' / ', '\n'), 'color': 'sky'}
-                            for k, s in enumerate(fv['seg_headers'].get().split('|')) if s.strip()]
+        if fv['xticks'].get() != ticks:
+            d['xticks'] = {str(k): s.strip() for k, s in enumerate(fv['xticks'].get().split('|')) if s.strip()}
+        if fv['seg_headers'].get() != heads:
+            previous = {h['segment']: h for h in d['seg_headers']}
+            d['seg_headers'] = [dict(previous.get(k, {'segment': k, 'color': 'sky'}), text=s.strip().replace(' / ', '\n'))
+                                for k, s in enumerate(fv['seg_headers'].get().split('|')) if s.strip()]
         for k in ('step', 'lw', 'clip', 'max_mag', 'name_y', 'headroom', 'fs', 'struct_frac'):
             if k in nums:
                 d[k] = nums[k]
@@ -1112,8 +1436,7 @@ class NMRView(ttk.Frame):
     def build_preview(self, parent):
         top = ttk.Frame(parent, style='Preview.TFrame', padding=self.theme.pad(14, 10, 14, 0))
         self.preview_top = top
-        short = {'ref': 'Ref.', 'break': 'Break', 'integ': 'Integral'}
-        self.switch = PreviewSwitch(top, [(k, short.get(k, T(t)) if get_language() == 'en' else T(t)) for k, t in MODES],
+        self.switch = PreviewSwitch(top, [(k, T_short(t)) for k, t in MODES],
                                     self.set_mode, self.theme)
         for button in self.switch.buttons.values():
             button.configure(padding=(self.theme.px(7), self.theme.px(4)))
@@ -1158,6 +1481,8 @@ class NMRView(ttk.Frame):
         for button in self.switch.buttons.values():
             button.configure(padding=(self.theme.px(7), self.theme.px(4)))
         self.refresh_traces()
+        if self.doc['traces']:
+            self.fit_preview()
 
     def set_mode(self, mode):
         self.mode = mode
@@ -1412,7 +1737,13 @@ class NMRView(ttk.Frame):
                 self.app.status(T('已添加上色区域，在「标注」页修改名称和颜色'), 'ok')
             else:
                 segs = self.doc['segments'] or [list(self.meta['segments'][0])]
-                self.doc['segments'] = core.break_segment(segs, d['k'], hi, lo)
+                broken = core.break_segment(segs, d['k'], hi, lo)
+                if not broken:
+                    d['span'].remove()
+                    self.canvas.draw_idle()
+                    self.app.status(T('断轴区域覆盖了整个分段，已保留原分段'), 'error')
+                    return
+                self.doc['segments'] = broken
                 self.doc['xticks'], self.doc['seg_headers'] = {}, []
                 self.sync_figure_form()
                 self.commit()
@@ -1516,8 +1847,12 @@ class NMRView(ttk.Frame):
         path = filedialog.asksaveasfilename(title=T('保存配置'), defaultextension='.nmrfig.json',
                                             filetypes=[(T('NMR 图配置'), '*.json')])
         if path:
-            with open(path, 'w', encoding='utf-8') as f:
-                json.dump(self.doc, f, ensure_ascii=False, indent=1)
+            try:
+                with open(path, 'w', encoding='utf-8') as f:
+                    json.dump(self.doc, f, ensure_ascii=False, indent=1)
+            except OSError as exc:
+                messagebox.showerror(T('保存失败'), str(exc))
+                return
             self.app.status(T('已保存配置：{path}').format(path=path), 'ok')
 
     def load_doc(self):
@@ -1527,40 +1862,59 @@ class NMRView(ttk.Frame):
 
     def _load_doc_path(self, path):
         try:
-            with open(path, encoding='utf-8') as f:
-                doc = core.default_doc() | json.load(f)
-            for t in doc['traces']:
+            with open(path, encoding='utf-8-sig') as f:
+                candidate_doc = _merge_doc(core.default_doc(), json.load(f))
+            _validate_doc(candidate_doc)
+            for t in candidate_doc['traces']:
                 core.read_bruker(t['path'])
+            if candidate_doc['traces']:
+                core.render(candidate_doc, Figure(dpi=100))
+            snapshot = json.dumps(candidate_doc)
         except Exception as exc:
             messagebox.showerror(T('打开失败'), str(exc))
             return
-        self.history.append(self._saved)
-        self.restore(json.dumps(doc))
+        previous = self._saved
+        self.restore(snapshot)
+        self.history.append(previous)
+        del self.history[:-100]
+        self.future.clear()
         self.app.status(T('已打开配置：{path}').format(path=path), 'ok')
 
-    def export_figure(self, path=None, dpi=None):
+    def export_figure(self, path=None, dpi=None, *, copy_image=False):
         if not self.doc['traces']:
             messagebox.showinfo(T('导出'), T('图中还没有谱线。'))
             return None
-        if path is None:
+        if path is None and not copy_image:
             path = filedialog.asksaveasfilename(title=T('导出图片'), defaultextension='.png', initialfile=self.doc.get('name', 'nmr_figure'),
                                                 filetypes=[('PNG', '*.png'), ('PDF', '*.pdf'), ('SVG', '*.svg'), ('TIFF', '*.tif')])
-        if not path:
+        if not path and not copy_image:
             return None
         try:
-            dpi = dpi or float(self.fv['dpi'].get() or 600)
+            dpi = 300 if copy_image else float(dpi if dpi is not None else self.fv['dpi'].get() or 600)
             w, h = self.doc['figsize']
+            if not (math.isfinite(dpi) and dpi > 0):
+                mark_valid(self.fig_widgets.get('dpi'), False)
+                raise ValueError(T('分辨率 (DPI) 必须为正数。'))
+            if w * dpi * h * dpi > 100_000_000:
+                mark_valid(self.fig_widgets.get('dpi'), False)
+                raise ValueError(T('导出图片超过 1 亿像素，请减小尺寸或 DPI。'))
             figure = Figure(figsize=(w, h), dpi=100, facecolor='white')
             meta = core.render(copy.deepcopy(self.doc), figure)
+            if copy_image:
+                copy_plot_image(self, figure)
+                return meta
             figure.savefig(path, dpi=dpi, facecolor='white')
         except Exception as exc:
-            messagebox.showerror(T('导出失败'), str(exc))
+            messagebox.showerror(T('复制图片失败') if copy_image else T('导出失败'), str(exc))
             return None
         msg = T('已保存图片：{path}').format(path=path)
         if meta['issues']:
             msg += '  ·  ⚠ ' + T('{n} 处重叠：').format(n=len(meta['issues'])) + meta['issues'][0]['msg']
         self.app.status(msg, 'error' if meta['issues'] else 'ok', timeout=12000)
         return meta
+
+    def copy_image(self):
+        self.export_figure(copy_image=True)
 
     # ---------- shell hooks ----------
     def shortcut_open(self):

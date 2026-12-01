@@ -1,7 +1,8 @@
 # Lab Plot Toolbox
 
-TEM scale bars and particle-size distributions, stacked XRD patterns with phase identification, and UV-Vis spectra — in one
-desktop app for Windows and macOS. English and Chinese interface, light and dark theme.
+Lab Plot Toolbox is a Windows and macOS desktop app for TEM scale bars and particle-size distributions, stacked XRD
+patterns with phase identification, UV-Vis spectra, and Bruker NMR referencing, integration and plotting.
+It has an English and Chinese interface and light and dark themes.
 
 Lab Plot Toolbox combines three earlier standalone programs —
 [TEM-graph-tool](https://github.com/Greenbean0123/TEM-graph-tool), [xrd-plotter](https://github.com/Greenbean0123/xrd-plotter)

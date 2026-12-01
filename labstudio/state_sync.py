@@ -1,60 +1,40 @@
 """Capture open work as plain data so views can be rebuilt in another language."""
 import json
-import re
 import tkinter as tk
 from copy import deepcopy
 from pathlib import Path
 
-from .i18n import T
-
-
 _FIELDS = {
-    'xrd': ('layers', 'palette', 'palette_index', 'match', 'startup_ids'),
+    'xrd': ('layers', 'palette', 'palette_index', 'match', 'startup_ids', '_initial_state_sig'),
     'tem': ('files', 'settings', 'current', 'csv_path', 'view'),
-    'uvvis': ('spectra',),
-    'nmr': ('doc', 'items', 'history', 'future', '_saved', 'mode'),
+    'uvvis': ('spectra', '_color_seq'),
+    'nmr': ('doc', 'items', 'history', 'future', '_saved', 'mode', 'peak_list', 'selected_label'),
 }
 _VARIABLES = {
     'xrd': ('broaden_on', 'mark_peaks', 'match_sample'),
     'tem': ('pdf',),
     'uvvis': ('legend', 'grid_lines'),
-    'nmr': ('folder',),
+    'nmr': ('folder', 'search'),
 }
 
 
-def _startup_layers_edited(view):
-    from .xrd.xrd_core import read_card
-
-    order = []
-    for layer in view.layers:
-        if layer.get('color') or layer.get('style') or not layer.get('visible', True):
-            return True
-        path = Path(layer['path'])
-        order.append((layer['kind'] == 'card', path.parent != view.startup_folder, path.name.casefold()))
-        if layer['kind'] == 'sample':
-            short = re.search(r'\d+C', path.stem)
-            original = short.group() if short else path.stem
-        else:
-            try:
-                original = read_card(path)['label']
-            except Exception:
-                return True
-        if layer['label'] != original:
-            return True
-    return order != sorted(order)
+def _nmr_has_work(doc):
+    return (any(doc.get(key) for key in ('traces', 'assignments', 'peaks', 'structures'))
+            or bool((doc.get('integration') or {}).get('ranges')))
 
 
-def has_unsaved_work(views: dict[str, tk.Widget]) -> bool:
+def has_unsaved_work(views: dict[str, tk.Widget], pending_snapshots=None) -> bool:
+    pending = pending_snapshots or {}
     tem, uvvis, nmr = (views.get(key) for key in ('tem', 'uvvis', 'nmr'))
-    if tem is not None and (tem.files or tem.csv_path):
+    tem_snapshot = pending.get('tem', {})
+    if (tem is not None and (tem.files or tem.csv_path)) or tem_snapshot.get('files') or tem_snapshot.get('csv_path'):
         return True
-    if uvvis is not None and uvvis.spectra:
+    if (uvvis is not None and uvvis.spectra) or pending.get('uvvis', {}).get('spectra'):
         return True
-    if nmr is not None and any(nmr.doc.get(key) for key in ('traces', 'assignments', 'peaks', 'structures')):
+    if (nmr is not None and _nmr_has_work(nmr.doc)) or _nmr_has_work(pending.get('nmr', {}).get('doc', {})):
         return True
     xrd = views.get('xrd')
-    return bool(xrd is not None and xrd.layers and
-                (not xrd.layers_from_startup() or _startup_layers_edited(xrd)))
+    return bool((xrd is not None and xrd.has_edits()) or pending.get('xrd', {}).get('edited'))
 
 
 def _values(variables):
@@ -80,7 +60,8 @@ def capture_all_views(views: dict[str, tk.Widget]) -> dict[str, dict]:
             state['vars'] = _values(view.vars)
         if key == 'xrd':
             state['phase_vars'] = _values(view.phase_vars)
-            state['loaded_defaults'] = True
+            state['loaded_defaults'] = view.loaded_defaults
+            state['edited'] = view.has_edits()
         elif key == 'tem':
             state['csv_columns'] = view.column_widget.cget('values')
             temp = Path(view.temp.name).resolve()
@@ -89,6 +70,14 @@ def capture_all_views(views: dict[str, tk.Widget]) -> dict[str, dict]:
                 path: (path.resolve().relative_to(temp), path.read_bytes())
                 for path in sources if path.resolve().is_relative_to(temp) and path.is_file()
             }
+        elif key == 'nmr':
+            state['dpi'] = view.fv['dpi'].get()
+            state['pick'] = _values(view.pick)
+            state['kind'] = view.kind_key()
+            int_trace = view.int_trace.get()
+            if not int_trace and view.doc.get('traces'):
+                int_trace = f"1. {view.doc['traces'][0]['label']}"
+            state['int_trace'] = int_trace
         pages = getattr(view, 'pages', None)
         if pages is not None:
             state['page'] = pages.current
@@ -101,15 +90,25 @@ def restore_view_state(key: str, view: tk.Widget, snapshot: dict) -> None:
     if key == 'tem' and state['temp_sources']:
         _restore_tem_sources(view, state)
     for name in _FIELDS[key]:
-        setattr(view, name, state[name])
-    for name in _VARIABLES[key]:
-        getattr(view, name).set(state[name])
+        if name in state:
+            setattr(view, name, state[name])
+    if key == 'xrd':
+        view._restoring = True
+    try:
+        for name in _VARIABLES[key]:
+            if name in state:
+                getattr(view, name).set(state[name])
+        if key in ('xrd', 'uvvis'):
+            _set_values(view.vars, state['vars'])
+        if key == 'xrd':
+            _set_values(view.phase_vars, state['phase_vars'])
+    finally:
+        if key == 'xrd':
+            view._restoring = False
 
     if key in ('xrd', 'uvvis'):
-        _set_values(view.vars, state['vars'])
         if key == 'xrd':
             view.loaded_defaults = state['loaded_defaults']
-            _set_values(view.phase_vars, state['phase_vars'])
             view.draw_palette()
             view.refresh_tree()
             if view.match is not None:
@@ -127,11 +126,25 @@ def restore_view_state(key: str, view: tk.Widget, snapshot: dict) -> None:
     elif key == 'tem':
         _restore_tem(view, state)
     elif key == 'nmr':
-        kinds = sorted({item['kind'] for item in view.items}, key=lambda kind: (kind == 'offline', kind))
-        view.kind_box.configure(values=[T('全部类型')] + [T('云端') if kind == 'offline' else kind for kind in kinds])
+        view.refresh_kind_choices()
+        view.set_kind_key(state.get('kind'))
         view.fill_items()
+        view._loading = True
+        try:
+            if 'dpi' in state:
+                view.fv['dpi'].set(state['dpi'])
+            if 'pick' in state:
+                _set_values(view.pick, state['pick'])
+            if 'int_trace' in state:
+                view.int_trace.set(state['int_trace'])
+        finally:
+            view._loading = False
         view.restore(json.dumps(state['doc']))
         view._saved = state['_saved']
+        if 'int_trace' in state and state['int_trace']:
+            view.int_trace.set(state['int_trace'])
+            view.refresh_integration()
+        view.populate_peaks()
         view.set_mode(state['mode'])
 
     if state.get('page') is not None:
@@ -162,7 +175,7 @@ def _restore_tem(view, state):
         view.listbox.selection_set(view.files.index(view.current))
     if view.csv_path:
         view.csv_label.configure(text=view.csv_path.name)
-        view.column_widget.configure(values=state['csv_columns'])
+    view.column_widget.configure(values=state['csv_columns'])
 
     view.loading = True
     view.settings = dict(state['settings'])

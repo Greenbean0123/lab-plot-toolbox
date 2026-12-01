@@ -18,7 +18,7 @@ import uuid
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from ..paths import APP_VERSION, data_directory as app_data_directory, legacy_xrd_directory
+from ..paths import APP_VERSION, data_directory as app_data_directory, legacy_xrd_directory, probe_writable_dir, write_json_atomic
 
 MAX_DOWNLOAD = 1024 * 1024 * 1024
 APP_BUNDLE = 'Lab Plot Toolbox.app'
@@ -46,9 +46,7 @@ def preferences():
 
 
 def save_preferences(automatic):
-    directory = data_directory()
-    directory.mkdir(parents=True, exist_ok=True)
-    (directory / 'updates.json').write_text(json.dumps({'automatic': bool(automatic)}, indent=2), encoding='utf-8')
+    write_json_atomic(data_directory() / 'updates.json', {'automatic': bool(automatic)})
 
 
 def require_https(url):
@@ -193,8 +191,14 @@ def installed_target():
         target = executable
     else:
         raise ValueError('Automatic installation supports Windows and macOS only.')
+    unable_to_write = 'The application folder is not writable. Move the app to a folder you own before updating.'
     if not os.access(target.parent, os.W_OK):
-        raise ValueError('The application folder is not writable. Move the app to a folder you own before updating.')
+        raise ValueError(unable_to_write)
+    if sys.platform == 'win32':
+        try:
+            probe_writable_dir(target.parent)
+        except OSError as error:
+            raise ValueError(unable_to_write) from error
     return target
 
 
