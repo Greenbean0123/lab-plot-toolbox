@@ -760,6 +760,16 @@ class LabStudio(tk.Tk):
                 self.after_cancel(job)
             except tk.TclError:
                 pass
+        if sys.platform == 'darwin':
+            for cmd_name in ('tk::mac::ShowPreferences', 'tk::mac::Quit'):
+                try:
+                    self.deletecommand(cmd_name)
+                except tk.TclError:
+                    pass
+            try:
+                self.configure(menu='')
+            except tk.TclError:
+                pass
         self.destroy()
 
 

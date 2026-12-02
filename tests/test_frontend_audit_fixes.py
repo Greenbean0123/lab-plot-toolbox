@@ -43,9 +43,8 @@ from labstudio.uvvis.view import UVVisView  # noqa: E402
 from labstudio.xrd.view import XRDView, discover  # noqa: E402
 
 
-def _make_host(test_case, tmp: Path):
-    """Create a lightweight hidden Tk root with Preferences, Theme and TaskRunner."""
-    root = tk.Tk()
+def _make_host(test_case, tmp: Path, root: tk.Tk):
+    """Reset a shared hidden Tk root with fresh Preferences, Theme and TaskRunner."""
     root.geometry('1200x800+0+0')
     root.withdraw()
     test_case.context.enter_context(patch.dict(os.environ, {
@@ -54,8 +53,11 @@ def _make_host(test_case, tmp: Path):
         'LABSTUDIO_NO_UPDATE_CHECK': '1',
     }))
     root.prefs = Preferences()
-    root.theme = theme_mod.Theme(root)
-    root.theme.apply()
+    if getattr(root, 'theme', None) is None:
+        root.theme = theme_mod.Theme(root)
+    root.theme.listeners.clear()
+    root.theme.set_language(get_language())
+    root.theme.set(mode='light', scale='100%')
     root.tasks = TaskRunner(root)
     root.updates = UpdateManager(root)
     root.status_messages = []
@@ -72,9 +74,13 @@ def _make_host(test_case, tmp: Path):
         with suppress(Exception):
             root.tasks.close()
         with suppress(tk.TclError):
+            app_mod.LabStudio.cancel_timers_of(root, root.winfo_children())
             for job in root.tk.splitlist(root.tk.call('after', 'info')):
                 root.after_cancel(job)
-            root.destroy()
+            for child in list(root.winfo_children()):
+                child.destroy()
+            root.theme.listeners.clear()
+            root.withdraw()
 
     test_case.addCleanup(cleanup)
     return root
@@ -233,15 +239,32 @@ class PureFrontendTests(unittest.TestCase):
         set_language('zh')
         self.assertEqual((T_short('定标'), T_short('断轴'), T_short('积分')), ('定标', '断轴', '积分'))
 
+    def test_shell_audit_in_isolated_process(self):
+        import subprocess
+        subprocess.run([sys.executable, str(Path(__file__).resolve()), '--shell-only'], check=True)
+
 
 class TkFrontendAuditTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._shared_root = tk.Tk()
+        cls._shared_root.geometry('1200x800+0+0')
+        cls._shared_root.withdraw()
+
+    @classmethod
+    def tearDownClass(cls):
+        with suppress(tk.TclError):
+            for job in cls._shared_root.tk.splitlist(cls._shared_root.tk.call('after', 'info')):
+                cls._shared_root.after_cancel(job)
+            cls._shared_root.destroy()
+
     def setUp(self):
         self.context = ExitStack()
         self.addCleanup(self.context.close)
         self.addCleanup(set_language, get_language())
         set_language('en')
         self.tmp = Path(self.context.enter_context(tempfile.TemporaryDirectory())).resolve()
-        self.root = _make_host(self, self.tmp)
+        self.root = _make_host(self, self.tmp, self.__class__._shared_root)
 
     # ---- NMR ----
     def test_nmr_negative_segments_roundtrip_validation_and_empty_break_guard(self):
@@ -1014,7 +1037,7 @@ class TkFrontendAuditTests(unittest.TestCase):
         self.assertEqual(called, [])
 
 
-class ShellAuditTests(unittest.TestCase):
+class _ShellAuditMixin:
     def setUp(self):
         self.context = ExitStack()
         self.addCleanup(self.context.close)
@@ -1236,4 +1259,10 @@ class ShellAuditTests(unittest.TestCase):
 
 
 if __name__ == '__main__':
+    if '--shell-only' in sys.argv:
+        sys.argv.remove('--shell-only')
+        case_cls = type('ShellAuditTests', (_ShellAuditMixin, unittest.TestCase), {})
+        suite = unittest.defaultTestLoader.loadTestsFromTestCase(case_cls)
+        runner = unittest.TextTestRunner(verbosity=2)
+        sys.exit(0 if runner.run(suite).wasSuccessful() else 1)
     unittest.main(verbosity=2)

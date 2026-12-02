@@ -110,9 +110,23 @@ class XRefineGuiTests(unittest.TestCase):
         sys.dont_write_bytecode = True
         mpl = tempfile.TemporaryDirectory(prefix='xrefine-gui-mpl-')
         cls.addClassCleanup(mpl.cleanup)
-        env = patch.dict(os.environ, {'PYTHONDONTWRITEBYTECODE': '1', 'MPLCONFIGDIR': mpl.name})
+        init_dir = Path(mpl.name).resolve() / 'boot'
+        (init_dir / 'startup').mkdir(parents=True)
+        env = patch.dict(os.environ, {
+            'PYTHONDONTWRITEBYTECODE': '1',
+            'MPLCONFIGDIR': str(Path(mpl.name).resolve() / 'mpl'),
+            'LABSTUDIO_DATA_DIR': str(init_dir / 'preferences'),
+            'LOCALAPPDATA': str(init_dir / 'local'),
+            'LABSTUDIO_NO_UPDATE_CHECK': '1',
+        })
         env.start()
         cls.addClassCleanup(env.stop)
+        prefs = Preferences()
+        prefs.set('language', 'en')
+        prefs.set('xrd_startup_folder', str(init_dir / 'startup'))
+        cls.app = LabStudio('xrd')
+        cls._initial_geometry = cls.app.geometry()
+        cls.addClassCleanup(cls.app.close)
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix='xrefine-gui-')
@@ -135,10 +149,20 @@ class XRefineGuiTests(unittest.TestCase):
         empty_startup.mkdir()
         prefs = Preferences()
         prefs.set('language', 'en')
+        prefs.set('theme', 'light')
+        prefs.set('scale', '100%')
+        prefs.set('sidebar_expanded', True)
         prefs.set('xrd_startup_folder', str(empty_startup))
-        self.app = LabStudio('xrd')
-        self.addCleanup(self.app.close)
+        self.app = self.__class__.app
+        self.app.prefs = prefs
+        set_language('en')
+        self.app.theme.mode = 'light'
+        self.app.theme.scale = '100%'
+        self.app.sidebar_expanded = True
+        self.app.current = 'xrd'
+        self.app.geometry(self.__class__._initial_geometry)
         self.app.report_callback_exception = lambda *exc: self.callback_errors.append(''.join(traceback.format_exception(*exc)))
+        self.app.rebuild(preserve_state=False)
         self.wait(lambda: 'xrd' in self.app.views and self.app.views['xrd'].loaded_defaults)
         self.app.cancel_animations()
         self.cif = self.tmp / 'Halide.cif'
@@ -675,10 +699,11 @@ class XRefineGuiTests(unittest.TestCase):
             self.wait(lambda: len(calls) >= 2 and calls[-1] is False, timeout=5)
         self.assertIsNone(view._drag)
 
-        # 150% scale + narrow window: all 5 direction buttons & 3 toggle checkbuttons stay visible inside bars
+        # 150% scale + narrow window (including 1024x768 CI screen clamp 944x658): all 5 direction buttons & 3 toggle checkbuttons stay visible inside bars
         self.app.set_scale('150%')
         min_w, min_h = self.app.minsize()
-        self.app.geometry(f'{min_w}x{min_h}')
+        self.app.minsize(944, 658)
+        self.app.geometry('944x658')
         self.app.update()
         self.wait(lambda: view.direction_buttons['111'].winfo_ismapped())
         self.app.update()
@@ -693,6 +718,7 @@ class XRefineGuiTests(unittest.TestCase):
         u_col = view.atom_tree.column('u_flag')
         heading_w = self.app.theme.fonts['caps'].measure(view.atom_tree.heading('u_flag', 'text'))
         self.assertGreaterEqual(int(u_col['minwidth']), heading_w)
+        self.app.minsize(min_w, min_h)
         self.app.set_scale('100%')
 
     def test_multiblock_cif_mixed_drop_hit_limit_and_zero_copy_pattern(self):

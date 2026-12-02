@@ -726,6 +726,7 @@ class ToolLayout:
         self._sash_hover = False
         self.split.bind('<Motion>', self._hover_sash, add='+')
         self.split.bind('<Leave>', lambda e: self._set_sash_hover(False), add='+')
+        self.split.bind('<Configure>', self._adapt_split, add='+')
         self.split.pack(fill='both', expand=True, padx=(0, theme.d(16)), pady=(0, theme.d(8)))
         self.controls = ttk.Frame(self.split, style='Canvas.TFrame')
         self.preview = ttk.Frame(self.split, style='Preview.TFrame')
@@ -758,6 +759,32 @@ class ToolLayout:
             if abs(int(self.sub.cget('wraplength')) - target) > 2:
                 self.sub.configure(wraplength=target)
 
+    def _apply_pane_widths(self, force_width=False):
+        if not self.split.winfo_exists():
+            return
+        sw = self.split.winfo_width()
+        target_ctrl = self.theme.px(self.controls_width)
+        min_ctrl = self.theme.px(290)
+        min_prev = self.theme.px(300)
+        if sw > 120 and sw < target_ctrl + min_prev:
+            min_ctrl = min(min_ctrl, max(160, int(sw * 0.44)))
+            min_prev = min(min_prev, max(160, int(sw * 0.40)))
+            target_ctrl = max(min_ctrl, min(target_ctrl, int(sw * 0.52)))
+            force_width = True
+        try:
+            if force_width:
+                self.split.paneconfigure(self.controls, minsize=min_ctrl, width=target_ctrl)
+            else:
+                self.split.paneconfigure(self.controls, minsize=min_ctrl)
+            self.split.paneconfigure(self.preview, minsize=min_prev)
+        except tk.TclError:
+            pass
+
+    def _adapt_split(self, event=None):
+        if event is not None and event.widget is not self.split:
+            return
+        self._apply_pane_widths(force_width=False)
+
     def paint(self):
         if not self.split.winfo_exists():
             return
@@ -765,11 +792,7 @@ class ToolLayout:
         self.split.configure(background=c['accent'] if self._sash_hover else c['border'], proxybackground=c['accent'])
         if self.theme.factor != self._last_factor:
             self._last_factor = self.theme.factor
-            try:
-                self.split.paneconfigure(self.controls, minsize=self.theme.px(290), width=self.theme.px(self.controls_width))
-                self.split.paneconfigure(self.preview, minsize=self.theme.px(300))
-            except tk.TclError:
-                pass
+            self._apply_pane_widths(force_width=True)
             self._adapt_header()
 
     def _hover_sash(self, event):
