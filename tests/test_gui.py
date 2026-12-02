@@ -31,6 +31,18 @@ def pump(app, n=15):
         app.update()
 
 
+def wait_until(app, condition, timeout=15.0):
+    import time
+    deadline = time.monotonic() + timeout
+    while not condition():
+        app.update()
+        if condition():
+            return
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f'Timed out after {timeout}s waiting for GUI state')
+        time.sleep(0.01)
+
+
 def main(out):
     messages = []
     messagebox.showinfo = lambda *a, **k: messages.append(('info', a))
@@ -44,6 +56,7 @@ def main(out):
 
     app = LabStudio('uvvis')
     app.report_callback_exception = lambda *exc: errors.append(''.join(traceback.format_exception(*exc)))
+    wait_until(app, lambda: 'uvvis' in app.views)
     pump(app)
 
     # ---- UV-Vis ----
@@ -187,8 +200,7 @@ def main(out):
     check('Accent bar glides to the selected tool', bar.winfo_ismapped() and app._indicator_job is None and
           abs(centre - (target.winfo_y() + target.winfo_height() / 2)) <= 2, f'{centre:.0f} px')
     app.toggle_sidebar()
-    while app._sidebar_job is not None:
-        app.update()
+    wait_until(app, lambda: app._sidebar_job is None)
     pump(app, 5)
     check('Sidebar collapses to icons', not app.sidebar_expanded and all(not b.cget('text') for b in app.nav_buttons.values())
           and app.sidebar.winfo_width() < 120 * app.dpi, f'{app.sidebar.winfo_width()} px')
@@ -197,8 +209,7 @@ def main(out):
     pump(app, 5)
     check('Collapsed icons navigate', app.current == 'tem')
     app.toggle_sidebar()
-    while app._sidebar_job is not None:
-        app.update()
+    wait_until(app, lambda: app._sidebar_job is None)
     pump(app, 5)
     check('Sidebar expands again', app.sidebar_expanded and app.prefs.get('sidebar_expanded') is True)
     app.open_settings()
@@ -225,11 +236,12 @@ def main(out):
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as folder:
         import os
-        os.environ['LOCALAPPDATA'] = folder  # keep the user's real preferences untouched
-        os.environ['LABSTUDIO_DATA_DIR'] = folder  # (macOS uses ~/Library otherwise)
+        resolved = Path(folder).resolve()
+        os.environ['LOCALAPPDATA'] = str(resolved)  # keep the user's real preferences untouched
+        os.environ['LABSTUDIO_DATA_DIR'] = str(resolved)  # (macOS uses ~/Library otherwise)
         os.environ['LABSTUDIO_NO_UPDATE_CHECK'] = '1'  # no network during tests
         try:
-            main(Path(folder))
+            main(resolved)
         except Exception:
             traceback.print_exc()
             results.append(('test run', False))

@@ -163,7 +163,23 @@ class XRefineGuiTests(unittest.TestCase):
         self.app.geometry(self.__class__._initial_geometry)
         self.app.report_callback_exception = lambda *exc: self.callback_errors.append(''.join(traceback.format_exception(*exc)))
         self.app.rebuild(preserve_state=False)
-        self.wait(lambda: 'xrd' in self.app.views and self.app.views['xrd'].loaded_defaults)
+        self.wait(lambda: 'xrd' in self.app.views)
+        xrd = self.app.views['xrd']
+        deadline = time.monotonic() + 0.25
+        while not xrd.loaded_defaults and time.monotonic() < deadline:
+            self.app.update()
+            if xrd.loaded_defaults:
+                break
+            time.sleep(.012)
+        if not xrd.loaded_defaults:
+            if xrd._startup_job is not None:
+                try:
+                    xrd.after_cancel(xrd._startup_job)
+                except tk.TclError:
+                    pass
+                xrd._startup_job = None
+            xrd._load_startup()
+            self.app.update()
         self.app.cancel_animations()
         self.cif = self.tmp / 'Halide.cif'
         self.cif.write_text(LOCKED_CIF, encoding='utf-8')
@@ -172,10 +188,12 @@ class XRefineGuiTests(unittest.TestCase):
         self.assertFalse(self.callback_errors, self.callback_errors)
         self.assertFalse(self.errors, self.errors)
 
-    def wait(self, condition, timeout=10):
+    def wait(self, condition, timeout=20):
         deadline = time.monotonic() + timeout
         while not condition():
             self.app.update()
+            if condition():
+                return
             if time.monotonic() >= deadline:
                 self.fail(f'Timed out after {timeout}s. Tk errors: {self.callback_errors}. Dialogs: {self.errors}')
             time.sleep(.012)

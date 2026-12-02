@@ -615,6 +615,11 @@ class LabStudio(tk.Tk):
         if self._status_job is not None:
             self.after_cancel(self._status_job)
             self._status_job = None
+        if sys.platform == 'darwin':
+            try:
+                self.configure(menu='')
+            except tk.TclError:
+                pass
         self.cancel_timers_of(self.winfo_children())
         for child in self.winfo_children():
             child.destroy()

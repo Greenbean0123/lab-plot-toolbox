@@ -678,7 +678,8 @@ class _Background:
         if self._basis is None:
             return np.zeros_like(values)
         weighted = values[self.active] * (self.weight[:, None] if values.ndim == 2 else self.weight)
-        return self._basis @ (self._q.T @ weighted)
+        with np.errstate(divide='ignore', over='ignore', invalid='ignore'):
+            return self._basis @ (self._q.T @ weighted)
 
     def project(self, values, fitted=None):
         if fitted is None:
