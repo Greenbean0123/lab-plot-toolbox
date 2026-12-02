@@ -28,7 +28,7 @@ class XRefineTest(unittest.TestCase):
     def setUp(self):
         work = tempfile.TemporaryDirectory(prefix='xrefine-test-')
         self.addCleanup(work.cleanup)
-        self.work = Path(work.name)
+        self.work = Path(work.name).resolve()
 
     def write(self, name, text, encoding='utf-8'):
         path = self.work / name

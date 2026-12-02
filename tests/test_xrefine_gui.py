@@ -117,7 +117,7 @@ class XRefineGuiTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix='xrefine-gui-')
         self.addCleanup(temp.cleanup)
-        self.tmp = Path(temp.name)
+        self.tmp = Path(temp.name).resolve()
         env = patch.dict(os.environ, {
             'LABSTUDIO_DATA_DIR': str(self.tmp / 'preferences'),
             'LOCALAPPDATA': str(self.tmp / 'local'),

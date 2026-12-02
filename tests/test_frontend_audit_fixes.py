@@ -146,7 +146,7 @@ class PureFrontendTests(unittest.TestCase):
 
     def test_xrd_discover_supports_patterns_extensions_and_root_classifier(self):
         with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
+            root = Path(folder).resolve()
             (root / 'patterns').mkdir()
             (root / 'references').mkdir()
             (root / 'patterns' / 'a.txt').write_text('20 10\n30 20\n', encoding='utf-8')
@@ -211,7 +211,7 @@ class PureFrontendTests(unittest.TestCase):
 
     def test_csv_atomic_write_preserves_bom_and_previous_file_on_failure(self):
         with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder) / 'result.csv'
+            path = Path(folder).resolve() / 'result.csv'
             for fallback in (False, True):
                 with self.subTest(fallback=fallback), ExitStack() as stack:
                     if fallback:
@@ -240,7 +240,7 @@ class TkFrontendAuditTests(unittest.TestCase):
         self.addCleanup(self.context.close)
         self.addCleanup(set_language, get_language())
         set_language('en')
-        self.tmp = Path(self.context.enter_context(tempfile.TemporaryDirectory()))
+        self.tmp = Path(self.context.enter_context(tempfile.TemporaryDirectory())).resolve()
         self.root = _make_host(self, self.tmp)
 
     # ---- NMR ----
@@ -1020,7 +1020,7 @@ class ShellAuditTests(unittest.TestCase):
         self.addCleanup(self.context.close)
         self.addCleanup(set_language, get_language())
         set_language('en')
-        self.tmp = Path(self.context.enter_context(tempfile.TemporaryDirectory()))
+        self.tmp = Path(self.context.enter_context(tempfile.TemporaryDirectory())).resolve()
         self.context.enter_context(patch.dict(os.environ, {
             'LABSTUDIO_DATA_DIR': str(self.tmp / 'shell_data'),
             'LOCALAPPDATA': str(self.tmp / 'shell_local'),

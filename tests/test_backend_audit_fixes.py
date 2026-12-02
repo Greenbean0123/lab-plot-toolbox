@@ -42,7 +42,7 @@ class BackendAuditTests(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
-        self.tmp = Path(folder.name)
+        self.tmp = Path(folder.name).resolve()
 
     def replace_contents(self, path, raw):
         before = path.stat()
