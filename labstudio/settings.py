@@ -66,7 +66,7 @@ class SettingsWindow(tk.Toplevel):
 
         body = section(outer, T('关于'))
         ttk.Label(body, text=f'{app_name()}  ·  {T("版本 {version}").format(version=APP_VERSION)}', style='Section.TLabel').pack(anchor='w')
-        hint(body, T('整合 XRD、TEM、UV-Vis 与 NMR 四合一科研制图工具（Greenbean0123），MIT 许可证。'))
+        hint(body, T('整合 XRD、XRefine、TEM、UV-Vis 与 NMR，涵盖科研制图、粉末精修与 3D 晶体查看（Greenbean0123）。MIT 许可证。'))
 
         bottom = ttk.Frame(outer, style='Canvas.TFrame')
         bottom.pack(fill='x', pady=(d(6), 0))

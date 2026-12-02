@@ -97,13 +97,13 @@ jobs:
           import tempfile
 
           with tempfile.TemporaryDirectory(prefix='labstudio-tests-', dir=os.environ['RUNNER_TEMP']) as folder:
-              env = dict(os.environ, LABSTUDIO_NO_UPDATE_CHECK='1')
+              env = dict(os.environ, LABSTUDIO_NO_UPDATE_CHECK='1', PYTHONDONTWRITEBYTECODE='1')
               for key, subdir in (('LABSTUDIO_DATA_DIR', 'data'), ('LOCALAPPDATA', 'local'), ('MPLCONFIGDIR', 'mpl')):
                   path = Path(folder) / subdir
                   path.mkdir()
                   env[key] = str(path)
               for suite in ('test_i18n', 'test_backend_opt', 'test_backend_audit_fixes', 'test_frontend_audit_fixes',
-                            'test_phase', 'test_updates', 'test_gui', 'test_nmr'):
+                            'test_phase', 'test_xrefine', 'test_xrefine_gui', 'test_updates', 'test_gui', 'test_nmr'):
                   args = ['-m', 'unittest', 'tests.test_backend_opt', '-v'] if suite == 'test_backend_opt' else [f'tests/{suite}.py']
                   subprocess.run([sys.executable, *args], env=env, check=True)
           PY

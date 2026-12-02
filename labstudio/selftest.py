@@ -1,6 +1,6 @@
 """Self-test for packaged builds: `Lab Plot Toolbox --self-test report.json`.
 
-Drives all four tools with synthetic data inside the frozen app, writes a JSON report and returns 0 on success.
+Drives all five tools inside the frozen app, writes a JSON report and returns 0 on success.
 Used on the build machines (Windows and macOS) so every published package has been exercised once.
 """
 import json
@@ -12,6 +12,8 @@ import time
 import traceback
 from pathlib import Path
 
+from .paths import APP_NAME
+
 
 def run(report_path):
     with tempfile.TemporaryDirectory(prefix='labstudio-selftest-') as folder:
@@ -19,7 +21,7 @@ def run(report_path):
         local = work / 'local'
         local.mkdir()
         isolated = {'LABSTUDIO_DATA_DIR': str(work / 'data'), 'LABSTUDIO_NO_UPDATE_CHECK': '1',
-                    'LOCALAPPDATA': str(local)}
+                    'LOCALAPPDATA': str(local), 'MPLCONFIGDIR': str(work / 'mpl')}
         previous = {key: os.environ.get(key) for key in isolated}
         os.environ.update(isolated)
         try:
@@ -143,10 +145,30 @@ def _run(report_path, work):
             nmr.export_figure(str(work / f'nmr.{fmt}'), dpi=150)
             check(f'NMR export {fmt.upper()}', (work / f'nmr.{fmt}').stat().st_size > 1000)
 
+        # XRefine: refine the measured PbSO4 tutorial pattern and export its fit and crystal.
+        from .xrefine import core as xrefine, structure3d
+        app.show('xrefine')
+        pump(0.5)
+        check('XRefine window', app.current == 'xrefine' and 'xrefine' in app.views)
+        project, fit = xrefine.run_refinement(xrefine.demo_project())
+        phase = project['phases'][0]
+        check('XRefine PbSO4 refinement', fit['metrics']['rwp'] < 7.65 and all(
+            phase['cell_sigma'].get(key, 0) > 0 for key in ('a', 'b', 'c')), f"Rwp {fit['metrics']['rwp']:.2f}%")
+        xrefine.make_rietveld_figure(project, fit).savefig(work / 'xrefine.svg')
+        files = xrefine.export_results_bundle(project, fit, work)
+        check('XRefine plot and data exports', (work / 'xrefine.svg').stat().st_size > 1000 and
+              len(files) == 5 and all(Path(file).stat().st_size > 0 for file in files) and
+              (work / 'xrefine_manifest.json').is_file() and xrefine.is_last_result_fresh(project))
+        round_trip = xrefine.load_cif_phase(files[-1])
+        scene = structure3d.build_crystal_scene(round_trip)
+        preview = structure3d.render_crystal_pil(scene, angles=structure3d.preset_angles('111', scene=scene))
+        check('XRefine CIF and 3D crystal', round_trip['cell'] == phase['cell'] and scene['geometry_table'] and
+              preview.size == (640, 520))
+
         # Interface: language and theme switching
         app.change_language('zh')
         pump(0.5)
-        check('Chinese interface', app.title().startswith('科研绘图工具箱'))
+        check('Chinese interface', app.title().startswith(APP_NAME))
         app.change_language('en')
         app.set_theme('dark')
         pump(0.5)

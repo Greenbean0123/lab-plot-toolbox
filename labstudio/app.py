@@ -41,6 +41,7 @@ def _win32_user32():
 TOOLS = [
     # key, nav label, nav caption, module, class
     ('xrd', 'XRD', '堆叠图谱 · 标准卡片', 'labstudio.xrd.view', 'XRDView'),
+    ('xrefine', 'XRefine', '结构精修 · 定量物相', 'labstudio.xrefine.view', 'XRefineView'),
     ('tem', 'TEM', '标尺 · 粒径分布', 'labstudio.tem.view', 'TEMView'),
     ('uvvis', 'UV-Vis', '吸收光谱 · 归一化', 'labstudio.uvvis.view', 'UVVisView'),
     ('nmr', 'NMR', '堆叠谱图 · 自动定标', 'labstudio.nmr.view', 'NMRView'),
@@ -184,7 +185,8 @@ class LabStudio(tk.Tk):
         self.update_button = ttk.Button(status_row, width=0, style='HeadAccent.TButton', command=lambda: self.updates.install())
         self.update_anchor = gear
         self.show_update_button(self.updates.release)
-        shortcut_text = T('⌘O 打开 · ⌘S 导出 · ⌘R 刷新预览') if sys.platform == 'darwin' else T('Ctrl+O 打开 · Ctrl+S 导出 · F5 刷新预览')
+        shortcut_text = (T('⌘O 打开 · ⌘S 保存或导出 · ⌘R 刷新预览') if sys.platform == 'darwin'
+                         else T('Ctrl+O 打开 · Ctrl+S 保存或导出 · F5 刷新预览'))
         ttk.Label(status_row, text=shortcut_text, style='Status.TLabel').pack(side='right', padx=pad(0, 6))
         self.stage = ttk.Frame(main, style='Canvas.TFrame')
         self.stage.pack(fill='both', expand=True)
@@ -215,8 +217,8 @@ class LabStudio(tk.Tk):
             names = ttk.Frame(top, style='Sidebar.TFrame')
             names.pack(side='left', fill='x', expand=True)
             ttk.Label(names, text=app_name(), style='Brand.TLabel').pack(anchor='w')
-            subtitle = 'Lab Plot Toolbox' if get_language() == 'zh' else 'TEM · XRD · UV-Vis · NMR'
-            ttk.Label(names, text=f'{subtitle}  {APP_VERSION}', style='SidebarMuted.TLabel').pack(anchor='w')
+            version = f'Lab Plot Toolbox  {APP_VERSION}' if get_language() == 'zh' else f'v{APP_VERSION}'
+            ttk.Label(names, text=version, style='SidebarMuted.TLabel').pack(anchor='w')
             ttk.Label(inner, text=T('工具'), style='SidebarMuted.TLabel', padding=pad(24, 0, 0, 8)).pack(fill='x')
         else:
             if 'brand' in self.icons:
@@ -508,6 +510,12 @@ class LabStudio(tk.Tk):
             view.redo()
             return 'break'
 
+    def send_to_xrefine(self, sample_path, cif_paths=(), wavelength=None):
+        self.show('xrefine')
+        view = self.views.get('xrefine')
+        if view is not None:
+            view.load_from_xrd(sample_path, cif_paths, wavelength=wavelength)
+
     # ---------- drag and drop ----------
     def on_file_drag_state(self, active, x_root=None, y_root=None):
         view = self.views.get(self.current)
@@ -532,8 +540,22 @@ class LabStudio(tk.Tk):
         paths = [Path(p) for p in paths if p]
         if not paths:
             return
+        if any(p.is_file() and (p.suffix.lower() in {'.instprm', '.prm', '.xye', '.xra'}
+                               or p.name.lower().endswith('.xrefine.json')) for p in paths):
+            self.show('xrefine')
+            xrefine_view = self.views.get('xrefine')
+            if self._dispatch_view_drop(xrefine_view, paths, x_root, y_root):
+                return
+            if xrefine_view is None:
+                names = ', '.join(p.name for p in paths[:3]) + ('…' if len(paths) > 3 else '')
+                self.status(T('当前工具不支持拖入的文件格式：{names}').format(names=names), 'error')
+            return
         view = self.views.get(self.current)
         if self._dispatch_view_drop(view, paths, x_root, y_root):
+            return
+        # Do not misroute or overwrite the error message if the active view recognized a file and rejected it.
+        supports = getattr(view, '_is_supported_drop', None)
+        if callable(supports) and any(supports(p) for p in paths):
             return
         # Smart routing when dropped files belong unambiguously to another tool.
         exts = {p.suffix.lower() for p in paths if p.is_file()}
@@ -554,9 +576,16 @@ class LabStudio(tk.Tk):
         self.status(T('当前工具不支持拖入的文件格式：{names}').format(names=names), 'error')
 
     # ---------- language ----------
+    def _prepare_views_for_rebuild(self):
+        try:
+            state_sync.prepare_views_for_rebuild(self.views)
+        except Exception:
+            traceback.print_exc()
+
     def change_language(self, lang):
         if lang == get_language() or lang not in LANGUAGES:
             return
+        self._prepare_views_for_rebuild()
         snapshots = self._capture_snapshots()
         self.prefs.set('language', lang)
         set_language(lang)
@@ -572,6 +601,8 @@ class LabStudio(tk.Tk):
         """Recreate every widget in the active language while preserving open data and settings."""
         tool = self.current
         if snapshots is None:
+            if preserve_state:
+                self._prepare_views_for_rebuild()
             snapshots = self._capture_snapshots() if preserve_state else {}
         self.tasks.cancel()
         for view in self.views.values():
@@ -723,6 +754,7 @@ class LabStudio(tk.Tk):
                     view.close()
                 except Exception:
                     traceback.print_exc()
+        self.cancel_timers_of(self.winfo_children())
         for job in self.tk.splitlist(self.tk.call('after', 'info')):
             try:
                 self.after_cancel(job)

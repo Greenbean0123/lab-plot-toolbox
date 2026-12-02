@@ -1,7 +1,7 @@
 # Lab Plot Toolbox
 
 Lab Plot Toolbox is a Windows and macOS desktop app for TEM scale bars and particle-size distributions, stacked XRD
-patterns with phase identification, UV-Vis spectra, and Bruker NMR referencing, integration and plotting.
+patterns with phase identification, UV-Vis spectra, Bruker NMR referencing and integration, and XRefine powder refinement.
 It has an English and Chinese interface and light and dark themes.
 
 Lab Plot Toolbox combines three earlier standalone programs —
@@ -23,7 +23,7 @@ Get the latest version from [Releases](https://github.com/Greenbean0123/lab-plot
 - **Windows:** SmartScreen may warn about an unknown publisher; choose **More info** → **Run anyway**.
 - The `…-XRD-Plotter-update.zip` files are only used by XRD Plotter's built-in updater; you don't need them.
 
-Every package is started once on its build machine and passes a self-test of all four tools (`--self-test`).
+Every package is started once on its build machine and passes a self-test of all five tools (`--self-test`).
 
 ## Updates
 
@@ -40,9 +40,11 @@ Existing XRD Plotter installations on Windows and macOS are offered Lab Plot Too
 | **TEM** | Read and recalibrate the original scale bar automatically; draggable new scale bar; zoomed inset; diameter histogram with Gaussian fit, optionally overlaid on the image; batch export; project files |
 | **UV-Vis** | Import multiple spectra; three normalization modes; export figures and data |
 | **NMR** | Scan a folder of Bruker experiments (1H, 13C, DEPT, 77Se …); automatic solvent referencing and DEPT phase check; stacked traces with broken axes, colour windows and letter labels; drag labels and traces in the preview; automatic peak picking and integration ranges with multiplicity, relative integrals (nuclei or mmol against an internal standard) and CSV export; overlap warnings; settings saved as JSON |
+| **XRefine** | Refine several CIF phases against a measured powder pattern with staged Rietveld or Le Bail fits, quantify Rietveld phase fractions with uncertainties, inspect a periodic 3D ball-and-stick structure, and export fit data and refined CIFs |
 
-The calculations reuse the original projects' code; `tests/test_equivalence.py` compares the output with the original
-programs pixel by pixel.
+`tests/test_equivalence.py` compares the existing plotting tools with the original programs pixel by pixel.
+XRefine uses the toolbox's existing Gemmi, NumPy, Matplotlib and Pillow dependencies. The bundled PbSO₄ example
+includes a measured pattern, a CIF and a GSAS instrument file.
 
 ## Run from source
 
@@ -52,10 +54,10 @@ On Windows, double-click **`启动.bat`**; on macOS, double-click **`启动.comm
 python -m venv .venv
 # Windows:
 .venv\Scripts\python -m pip install -r requirements.txt
-.venv\Scripts\python main.py          # optionally pass xrd | tem | uvvis | nmr
+.venv\Scripts\python main.py          # optionally pass xrd | tem | uvvis | nmr | xrefine
 # macOS / Linux:
 .venv/bin/python -m pip install -r requirements.txt
-.venv/bin/python main.py              # optionally pass xrd | tem | uvvis | nmr
+.venv/bin/python main.py              # optionally pass xrd | tem | uvvis | nmr | xrefine
 ```
 
 Requires Python 3.9+ with Tkinter. Runtime dependencies are about 150 MB; SciPy is not needed.
@@ -76,6 +78,7 @@ macOS (Intel). Pushing a `v*` tag that matches the version in `labstudio/paths.p
 ```sh
 python tests/test_gui.py          # interface actions and exports
 python tests/test_phase.py        # phase matching and Scherrer size
+python tests/test_xrefine.py      # measured PbSO4 refinement, QPA, CIF and crystal rendering
 python tests/test_nmr.py          # NMR reader, referencing and preview interactions
 python tests/test_i18n.py         # every interface string has an English translation
 python tests/test_updates.py      # signed updates, install and rollback

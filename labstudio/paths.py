@@ -9,7 +9,7 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 
 APP_NAME = '科研绘图工具箱'
-APP_VERSION = '0.1.8'
+APP_VERSION = '0.1.9'
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 ASSETS = Path(__file__).resolve().parent / 'assets'
 DEMO_DATA = PROJECT_DIR / 'demo-data'

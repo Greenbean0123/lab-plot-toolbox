@@ -33,6 +33,9 @@ def has_unsaved_work(views: dict[str, tk.Widget], pending_snapshots=None) -> boo
         return True
     if (nmr is not None and _nmr_has_work(nmr.doc)) or _nmr_has_work(pending.get('nmr', {}).get('doc', {})):
         return True
+    xrefine = views.get('xrefine')
+    if (xrefine is not None and xrefine.has_edits()) or pending.get('xrefine', {}).get('edited'):
+        return True
     xrd = views.get('xrd')
     return bool((xrd is not None and xrd.has_edits()) or pending.get('xrd', {}).get('edited'))
 
@@ -47,9 +50,21 @@ def _set_values(variables, values):
             variables[key].set(value)
 
 
+def prepare_views_for_rebuild(views: dict[str, tk.Widget]) -> None:
+    """Allow active views (e.g. a running XRefine fit) to flush accepted work before snapshot capture."""
+    for view in tuple(views.values()):
+        hook = getattr(view, 'prepare_for_rebuild', None)
+        if callable(hook):
+            hook()
+
+
 def capture_all_views(views: dict[str, tk.Widget]) -> dict[str, dict]:
     snapshots = {}
     for key, view in views.items():
+        if key == 'xrefine':
+            # XRefine manages its own snapshot so read-only pattern arrays stay zero-copy and writeable=False.
+            snapshots[key] = view.capture_state()
+            continue
         if key not in _FIELDS:
             continue
         if key == 'tem' and view.current:
@@ -86,6 +101,9 @@ def capture_all_views(views: dict[str, tk.Widget]) -> dict[str, dict]:
 
 
 def restore_view_state(key: str, view: tk.Widget, snapshot: dict) -> None:
+    if key == 'xrefine':
+        view.restore_state(snapshot)
+        return
     state = deepcopy(snapshot)
     if key == 'tem' and state['temp_sources']:
         _restore_tem_sources(view, state)

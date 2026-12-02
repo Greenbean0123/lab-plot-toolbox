@@ -45,9 +45,9 @@ for platform_key, (name, fmt) in files.items():
     assets[platform_key] = {'url': f'https://github.com/{NEW_REPO}/releases/download/v{VERSION}/{name}',
                             'size': size, 'sha256': digest, 'format': fmt}
 
-notes = (f'XRD Plotter is now Lab Plot Toolbox {VERSION} (XRD + TEM + UV-Vis + NMR in one app). '
+notes = (f'XRD Plotter is now Lab Plot Toolbox {VERSION} (XRD + TEM + UV-Vis + NMR + XRefine powder refinement). '
          'Your startup data folder and settings stay where they are. '
-         f'XRD Plotter 已并入 Lab Plot Toolbox {VERSION}（XRD、TEM、UV-Vis 和 NMR），启动数据文件夹和设置保持不变。')
+         f'XRD Plotter 已并入 Lab Plot Toolbox {VERSION}（XRD、TEM、UV-Vis、NMR 和 XRefine 粉末衍射精修），启动数据文件夹和设置保持不变。')
 payload = {'schema': 1, 'version': VERSION, 'notes': notes, 'assets': assets}
 canonical = json.dumps(payload, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode('utf-8')
 key = serialization.load_pem_private_key((XRD / '.release-keys' / 'update-signing-key.pem').read_bytes(), None)
@@ -66,15 +66,15 @@ manifest.write_text(json.dumps(envelope, indent=2, ensure_ascii=False) + '\n', e
 
 body = f"""## XRD Plotter → Lab Plot Toolbox {VERSION}
 
-XRD Plotter has been merged into **[Lab Plot Toolbox](https://github.com/{NEW_REPO})** — XRD, TEM, UV-Vis and NMR plotting
-in one app, now with XRD phase identification (multi-phase matching, (hkl) assignment, Scherrer size).
+XRD Plotter is part of **[Lab Plot Toolbox](https://github.com/{NEW_REPO})**, which combines XRD, TEM, UV-Vis and NMR
+plotting with XRefine powder diffraction refinement, quantitative phase analysis and 3D crystal previews.
 
 **Windows and macOS:** XRD Plotter offers this update by itself (or click *Check for Updates*). Your startup data
 folder and settings keep loading. On macOS the app keeps the name *XRD Plotter* in Applications after the update.
 
 ---
 
-XRD Plotter 已并入 **Lab Plot Toolbox**，其中包含 XRD、TEM、UV-Vis 和 NMR 模块，新增 XRD 物相匹配与谢乐晶粒尺寸计算。
+XRD Plotter 已并入 **Lab Plot Toolbox**，其中包含 XRD、TEM、UV-Vis、NMR 和 XRefine。XRefine 支持粉末衍射精修、定量物相分析和三维晶体预览。
 Windows 和 Mac 版都会在软件内自动提示更新。
 
 <details><summary>Update feed</summary>

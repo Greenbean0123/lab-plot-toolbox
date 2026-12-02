@@ -1,40 +1,36 @@
-## Lab Plot Toolbox 0.1.8
+## Lab Plot Toolbox 0.1.9
 
-**Drag-and-drop anywhere, redesigned XRD Layers, faster previews, and native macOS polish.**
+**New fifth tool — XRefine (native multi-phase Rietveld & Le Bail refinement, quantitative phase analysis, and 3D crystal structure viewer) — plus faster previews, 300-DPI clipboard copy, and reliability hardening across all five tools.**
 
-TEM scale bars and size distributions, stacked XRD patterns with phase identification, UV-Vis spectra and NMR spectra — one window.
+Stacked XRD patterns with phase identification, **XRefine** powder structure refinement & QPA, TEM scale bars and size distributions, UV-Vis spectra, and NMR spectra — one lightweight window (~58 MB, zero external crystallography runtime required).
 
 ### Downloads
 
 | System | File |
 |---|---|
-| Windows 10 / 11 (64-bit) | `LabPlotToolbox-0.1.8-Windows-x64.exe` (single file) or `…-Windows-x64.zip` (folder, starts faster) |
-| macOS 11+ on Apple silicon (M1–M4) | `LabPlotToolbox-0.1.8-macOS-arm64.dmg` |
-| macOS 11+ on Intel | `LabPlotToolbox-0.1.8-macOS-x86_64.dmg` |
+| Windows 10 / 11 (64-bit) | `LabPlotToolbox-0.1.9-Windows-x64.exe` (single file) or `…-Windows-x64.zip` (folder, starts faster) |
+| macOS 11+ on Apple silicon (M1–M4) | `LabPlotToolbox-0.1.9-macOS-arm64.dmg` |
+| macOS 11+ on Intel | `LabPlotToolbox-0.1.9-macOS-x86_64.dmg` |
 
-Every package was started once on its build machine and passed an automatic self-test of all four tools.
+Every package was started once on its build machine and passed an automatic self-test of all five tools.
 
 **macOS:** the app is not notarized by Apple. On first launch, right-click the app → **Open** → **Open**
 (or System Settings → Privacy & Security → **Open Anyway**).
 
 **Windows:** SmartScreen may warn about an unknown publisher; choose **More info** → **Run anyway**.
 
-Installed 0.1.7 apps offer this version at startup (Settings → Updates).
+Installed 0.1.8 apps offer this version at startup (Settings → Updates).
 
-### Drag & drop and file formats
+### New tool: XRefine (Powder XRD Refinement, QPA & 3D Crystal Viewer)
 
-- Drop files or folders directly into the window on both Windows (native OLE `IDropTarget`) and macOS (native Cocoa + Dock icon / Finder *Open With*), with live hover highlights and cross-tool routing
-- XRD now imports standard 2-column patterns (`.csv`, `.txt`, `.dat`, `.xy`, `.asc` without a background column) in addition to 3-column Rietveld CSVs
+- **Staged adaptive Rietveld & Le Bail refinement (`S0 → S5`)**: variable-projection Chebyshev (`0–24` order) or Whittaker background + active-set non-negative scale factors, zero/sample displacement, symmetry-constrained unit cells across all seven crystal systems, Thompson–Cox–Hastings Pseudo-Voigt peak profiles with 8-node Finger–Cox–Jephcoat low-angle axial divergence (`SH/L`) and coarse-bin quadrature, March–Dollase preferred orientation, Wyckoff-stabilizer-subspace atomic coordinates, and `Uiso` thermal parameters with physical acceptance gates and cooperative `Stop`
+- **Quantitative Phase Analysis (`wt% ± σ`)**: Hill & Howard weight fractions and full coupled Jacobian covariance uncertainties, automatic rank-deficiency detection, and coherent domain size / microstrain estimates
+- **Broad crystallography format support**: 2-, 3- and 5-column powder patterns (`.csv`, `.xy`, `.xye`, `.dat`, `.txt`, `.asc`), classic GSAS `.XRA` (`BANK/CONST/STD`) and `.PRM` files, GSAS-II `.instprm` (`PXC`, `Z`, `Azimuth`), multi-block `.cif` files, ionic scattering factors (`Fe3+`, `Ca2+`, `O2-`) with Cromer–Liberman anomalous dispersion, and anisotropic `Uij → Ueq` conversion
+- **Interactive 3D crystal structure viewer**: smooth mouse-drag rotation and scroll zoom (fast interactive pass + 2× supersampled still/export rendering), exact direct-lattice `[100] / [010] / [001] / [111]` viewing alignment for triclinic/monoclinic/hexagonal cells, pie-sector rendering for disordered co-occupied sites, `1×1×1` / `2×2×2` supercells, and a symmetry-unique coordination bond-length table
+- **One-click XRD → XRefine workflow**: send the selected sample pattern and visible `.cif` cards directly from XRD to XRefine with automatic Cu / Mo / Co Kα₁/Kα₂ doublet preservation, and export publication 3-panel Rietveld figures (`PNG/PDF/SVG/TIFF`), refined `.cif` structures, and reproducible CSV bundles
 
-### Interface & workflow polish
+### Performance, clipboard & reliability improvements across all tools
 
-- **XRD Layers**: embedded dashed drop zone when empty, live layer counter with quick *Show all / Hide all / Clear* links, distinct 3-stick badges for reference cards, click-swatch recoloring, context menu, and an inline selected-layer style bar
-- **Interactive empty states**: quick-action cards across XRD, TEM, UV-Vis and NMR, hiding inactive toolbars until data is loaded
-- **Progressive disclosure & validation**: TEM histogram-overlay and zoomed-inset detail panels expand only when enabled; invalid numeric fields highlight inline without modal interruptions; unselected NMR detail forms disable cleanly
-- **Lossless language switching**: switching between English and Chinese preserves open patterns, images, spectra, NMR documents and settings
-- **Native dark/light window chrome**: title bars match the active theme on Windows 10/11 and macOS Aqua
-
-### macOS adaptation & performance
-
-- Native macOS menu bar (*Settings…* `⌘,`, safe *Quit* `⌘Q`, *Edit* / *View* / *Window* menus, `⌘R` refresh, `⌘1`–`⌘4` tool switching), two-finger / `Control`-click context menus, smooth trackpad zooming in TEM, `⌘`+scroll scaling in NMR, iCloud Drive dataless placeholder detection without blocking scans, and a double-clickable `启动.command` launcher
-- Faster theme/scale switching via 9-slice shape caching, cached XRD sample reads with Figure reuse, asynchronous NMR folder scanning, and cancellable TEM batch exports
+- **One-shortcut 300-DPI Copy Image (`Ctrl+Shift+C` / `⇧⌘C`)** across XRD, XRefine, TEM, UV-Vis and NMR
+- **Faster interactive previews**: lazy `pdfplumber` import for faster cold start, Tk font metric caching, viewport-cropped TEM RGBA preview rendering, min-max envelope decimation for dense XRD / UV-Vis / NMR curves, and cached multi-phase Rietveld Jacobians
+- **TEM & data safety**: *Apply Current Style to All* batch synchronization, proper handling of 16-bit / float / `MINISWHITE` / palette TIFF micrographs, lossless multi-round `EN ↔ 中文` language switching across unvisited background tools, and atomic file exports

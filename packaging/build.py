@@ -32,6 +32,7 @@ RELEASE = Path(os.environ.get('LABSTUDIO_RELEASE_DIR', ROOT / 'release'))  # ove
 WORK = ROOT / 'build' / 'pyinstaller'
 
 HIDDEN = ['labstudio.xrd.view', 'labstudio.tem.view', 'labstudio.uvvis.view', 'labstudio.nmr.view',  # loaded by name on first use
+          'labstudio.xrefine', 'labstudio.xrefine.core', 'labstudio.xrefine.structure3d', 'labstudio.xrefine.view',
           'labstudio.update.manager', 'labstudio.update.installer', 'labstudio.update.cleanup',
           'labstudio.dnd', 'labstudio.async_tasks', 'labstudio.state_sync',
           'labstudio.settings', 'labstudio.selftest', 'PIL._tkinter_finder',
@@ -129,7 +130,7 @@ def build_mac(xrd_compat=False):
                 NSRequiresAquaSystemAppearance=False, LSApplicationCategoryType='public.app-category.education',
                 CFBundleDocumentTypes=[
                     dict(viewer, CFBundleTypeName='Scientific plotting files',
-                         CFBundleTypeExtensions=['csv', 'txt', 'dat', 'xy', 'asc', 'cif', 'pdf', 'tif', 'tiff', 'json']),
+                         CFBundleTypeExtensions=['csv', 'txt', 'dat', 'xy', 'xye', 'xra', 'asc', 'cif', 'instprm', 'prm', 'pdf', 'tif', 'tiff', 'json']),
                     dict(viewer, CFBundleTypeName='Data and folders',
                          LSItemContentTypes=['public.data', 'public.content', 'public.folder']),
                 ])

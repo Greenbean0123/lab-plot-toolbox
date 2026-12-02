@@ -22,7 +22,7 @@ from .xrd_core import read_sample, read_card, make_figure, export_data, palette_
 from .phase import broaden, sample_peaks, scherrer_size, match
 from ..paths import DEMO_DATA, data_directory, legacy_xrd_directory
 from ..theme import rounded
-from ..widgets import (ToolLayout, Segmented, Form, PlotToolbar, Dialog, EmptyState, DropZone, ColorSwatch,
+from ..widgets import (ToolLayout, Segmented, Form, PlotToolbar, Dialog, EmptyState, DropZone, ColorSwatch, Tooltip,
                        section, hint, button_row, ask_string, figure_canvas, fit_figure, mark_valid,
                        bind_context_menu, bind_option_vertical, copy_plot_image, write_csv_atomic)
 from ..i18n import T
@@ -962,7 +962,14 @@ class XRDView(ttk.Frame):
             self.phase_vars[key].trace_add('write', lambda *_: self._on_match_param_changed())
         self.mark_peaks = tk.BooleanVar(self, value=True)
         form.check(T('在预览中标出峰的归属（不进入导出图）'), self.mark_peaks, lambda: self.draw(quiet=True))
-        ttk.Button(body, text=T('匹配所有显示的卡片'), width=0, style='Accent.TButton', command=self.run_match).pack(fill='x', pady=(8, 0))
+        actions = ttk.Frame(body)
+        actions.pack(fill='x', pady=(8, 0))
+        ttk.Button(actions, text=T('匹配所有显示的卡片'), width=0, style='Accent.TButton',
+                   command=self.run_match).pack(side='left', fill='x', expand=True)
+        self.send_to_xrefine_button = ttk.Button(actions, text=T('送入精修'), width=0, command=self.send_to_xrefine)
+        self.send_to_xrefine_button.pack(side='right', padx=(self.theme.d(6), 0))
+        Tooltip(self.send_to_xrefine_button,
+                T('将当前样品图谱、可见 CIF 与波长送入 XRefine（Cu / Mo / Co 靶自动启用 Kα₁+Kα₂ 双线）'))
         hint(body, T('用样品图谱中找到的峰，与每张显示中的卡片比对：「命中」= 卡片强峰在样品中被找到的比例（按强度加权），'
                      '「解释」= 样品峰被该卡片解释的比例（按峰高加权），匹配度为二者的几何平均。'))
         body = section(page, T('匹配结果'))
@@ -1030,6 +1037,29 @@ class XRDView(ttk.Frame):
         variables = (*[self.vars[key] for key in ('xmin', 'xmax', 'wavelength')],
                      *[self.phase_vars[key] for key in ('tolerance', 'prominence', 'instrument', 'k')])
         return sample, cards, tuple(self._numeric_key(var.get()) for var in variables)
+
+    def send_to_xrefine(self):
+        index = self.selected()
+        selected = self.layers[index] if index is not None else None
+        sample = (selected if selected is not None and selected['kind'] == 'sample'
+                  else self.sample_choices().get(self.match_sample.get()))
+        if sample is None:
+            self.app.status(T('请先添加样品图谱'), 'error')
+            return
+        try:
+            wavelength = float(self.vars['wavelength'].get())
+            if not np.isfinite(wavelength) or wavelength <= 0:
+                raise ValueError
+        except ValueError:
+            mark_valid(self.field_widgets.get('wavelength'), False)
+            messagebox.showerror(T('送入精修'), T('X 射线波长必须是有限的正数。'), parent=self)
+            return
+        mark_valid(self.field_widgets.get('wavelength'), True)
+        cards = list(dict.fromkeys(
+            layer['path'] for layer in self.layers if layer['kind'] == 'card' and layer['visible']
+            and Path(layer['path']).suffix.lower() == '.cif'
+        ))
+        self.app.send_to_xrefine(sample['path'], cards, wavelength=wavelength)
 
     def run_match(self):
         layer = self.sample_choices().get(self.match_sample.get())
