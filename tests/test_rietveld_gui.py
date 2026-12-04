@@ -1,4 +1,4 @@
-"""Exercise XRefine through the Tk shell, real refinement engine and exports."""
+"""Exercise Rietveld through the Tk shell, real refinement engine and exports."""
 import os
 import shutil
 import struct
@@ -22,7 +22,7 @@ from labstudio.i18n import get_language, set_language
 from labstudio.paths import DEMO_DATA, Preferences
 
 
-DEMO = DEMO_DATA / 'xrefine'
+DEMO = DEMO_DATA / 'rietveld'
 LOCKED_CIF = """data_halide
 _cell_length_a 5.64
 _cell_length_b 5.64
@@ -104,11 +104,11 @@ O1 O 0.10 0.40 0.35 0.012
 """
 
 
-class XRefineGuiTests(unittest.TestCase):
+class RietveldGuiTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         sys.dont_write_bytecode = True
-        mpl = tempfile.TemporaryDirectory(prefix='xrefine-gui-mpl-')
+        mpl = tempfile.TemporaryDirectory(prefix='rietveld-gui-mpl-')
         cls.addClassCleanup(mpl.cleanup)
         init_dir = Path(mpl.name).resolve() / 'boot'
         (init_dir / 'startup').mkdir(parents=True)
@@ -129,7 +129,7 @@ class XRefineGuiTests(unittest.TestCase):
         cls.addClassCleanup(cls.app.close)
 
     def setUp(self):
-        temp = tempfile.TemporaryDirectory(prefix='xrefine-gui-')
+        temp = tempfile.TemporaryDirectory(prefix='rietveld-gui-')
         self.addCleanup(temp.cleanup)
         self.tmp = Path(temp.name).resolve()
         env = patch.dict(os.environ, {
@@ -199,22 +199,22 @@ class XRefineGuiTests(unittest.TestCase):
             time.sleep(.012)
 
     def demo(self):
-        self.app.nav_buttons['xrefine'].invoke()
-        view = self.app.views['xrefine']
+        self.app.nav_buttons['rietveld'].invoke()
+        view = self.app.views['rietveld']
         view.demo_button.invoke()
         self.wait(lambda: view.result is not None and view.canvas.get_tk_widget().winfo_ismapped())
         return view
 
     def test_sidebar_xrd_transfer_and_drop_routing(self):
         app = self.app
-        self.assertEqual(list(app.nav_buttons), ['xrd', 'xrefine', 'tem', 'uvvis', 'nmr'])
+        self.assertEqual(list(app.nav_buttons), ['xrd', 'rietveld', 'tem', 'uvvis', 'nmr'])
         self.assertTrue(all(button.cget('image') for button in app.nav_buttons.values()))
         original_size = app.geometry()
         width, height = app.minsize()
         app.geometry(f'{width}x{height}')
-        app.show('xrefine')
+        app.show('rietveld')
         app.update()
-        view = app.views['xrefine']
+        view = app.views['rietveld']
         self.assertLessEqual(view.empty.winfo_reqwidth(), view.plot_stage.winfo_width())
         app.geometry(original_size)
         for key in ('tem', 'uvvis', 'nmr', 'xrd'):
@@ -231,10 +231,10 @@ class XRefineGuiTests(unittest.TestCase):
         xrd.refresh_tree(xrd.layers[0]['id'])
         xrd.vars['wavelength'].set('1.54056')
         xrd.pages.select(1, animate=False)
-        self.assertEqual(xrd.send_to_xrefine_button.cget('text'), 'Send to XRefine')
-        xrd.send_to_xrefine_button.invoke()
-        self.assertEqual(app.current, 'xrefine')
-        view = app.views['xrefine']
+        self.assertEqual(xrd.send_to_rietveld_button.cget('text'), 'Send to Rietveld')
+        xrd.send_to_rietveld_button.invoke()
+        self.assertEqual(app.current, 'rietveld')
+        view = app.views['rietveld']
         self.wait(lambda: view.canvas.get_tk_widget().winfo_ismapped())
         self.assertEqual(Path(view.pattern['path']), sample)
         self.assertEqual([Path(phase['path']) for phase in view.project['phases']], [cif])
@@ -249,11 +249,11 @@ class XRefineGuiTests(unittest.TestCase):
             shutil.copyfile(sample, path)
             app.show('xrd')
             app.on_file_drop([path])
-            self.assertEqual(app.current, 'xrefine')
+            self.assertEqual(app.current, 'rietveld')
             self.assertEqual(Path(view.pattern['path']), path)
         app.show('xrd')
         app.on_file_drop([DEMO / 'INST_XRY.PRM', self.cif])
-        self.assertEqual(app.current, 'xrefine')
+        self.assertEqual(app.current, 'rietveld')
         self.assertTrue(view.project['instrument']['calibrated'])
         self.assertEqual(len(view.project['phases']), 2)
 
@@ -286,7 +286,7 @@ class XRefineGuiTests(unittest.TestCase):
         self.app.update()
 
     def test_real_fit_step_and_cooperative_stop(self):
-        from labstudio.xrefine import core
+        from labstudio.rietveld import core
 
         view = self.demo()
         initial = view.result['metrics']['rwp']
@@ -344,11 +344,11 @@ class XRefineGuiTests(unittest.TestCase):
         self.assertLess(view.result['metrics']['rwp'], initial)
         self.assertIn('Accepted results were kept', view.fit_status.get())
         self.assertEqual(view.fit_buttons[0].cget('text'), 'Fit')
-        self.assertNotIn('xrefine_fit', self.app.tasks._tasks)
+        self.assertNotIn('rietveld_fit', self.app.tasks._tasks)
         self.assertIsNone(self.app.tasks._after_id)
 
     def test_crystal_rotation_zoom_theme_and_geometry(self):
-        from labstudio.xrefine import structure3d
+        from labstudio.rietveld import structure3d
 
         view = self.demo()
         view.switch.buttons['crystal3d'].invoke()
@@ -412,14 +412,14 @@ class XRefineGuiTests(unittest.TestCase):
         for language in ('zh', 'en'):
             app.change_language(language)
             app.cancel_animations()
-            self.assertNotIn('xrefine', app.views)
-            self.assertIn('xrefine', app._restoring_snapshots)
+            self.assertNotIn('rietveld', app.views)
+            self.assertIn('rietveld', app._restoring_snapshots)
             self.assertTrue(state_sync.has_unsaved_work(app.views, app._restoring_snapshots))
         with patch.object(messagebox, 'askyesno', return_value=False) as confirm:
             app.request_close()
             confirm.assert_called_once()
-        app.show('xrefine')
-        view = app.views['xrefine']
+        app.show('rietveld')
+        view = app.views['rietveld']
         after = view.capture_state()
         for key in ('project', 'page', 'preview_mode', 'angles', 'zoom', 'selected_phase_id', 'vars', '_geometry_open'):
             self.assertEqual(after[key], before[key], key)
@@ -431,18 +431,18 @@ class XRefineGuiTests(unittest.TestCase):
 
         app.change_language('zh')
         app.cancel_animations()
-        view = app.views['xrefine']
+        view = app.views['rietveld']
         self.assertEqual(view.pages.titles[0], '数据与仪器')
         self.assertEqual(view.figure.axes[0].get_ylabel(), '强度 (计数)')
         app.change_language('en')
         app.cancel_animations()
-        view = app.views['xrefine']
+        view = app.views['rietveld']
         self.assertEqual(view.figure.axes[0].get_ylabel(), 'Intensity (counts)')
         view.switch_preview('rietveld')
         self.assertEqual(view.figure.axes[-1].get_xlim(), (25, 70))
         self.assertEqual(view.figure.axes[0].get_title(), 'PbSO4 refinement')
 
-        project = self.tmp / 'analysis.xrefine.json'
+        project = self.tmp / 'analysis.rietveld.json'
         with patch.object(filedialog, 'asksaveasfilename', return_value=str(project)):
             self.assertEqual(app.shortcut('shortcut_save'), 'break')
         self.assertTrue(project.is_file())
@@ -452,9 +452,23 @@ class XRefineGuiTests(unittest.TestCase):
         self.assertTrue(view.has_edits())
         app.show('xrd')
         app.on_file_drop([project])
-        self.assertEqual(app.current, 'xrefine')
+        self.assertEqual(app.current, 'rietveld')
         self.assertEqual(view.vars['title'].get(), 'PbSO4 refinement')
         self.assertFalse(view.has_edits())
+        # Legacy .xrefine.json drop & legacy tool key alias compatibility + recent project tracking
+        legacy_project = self.tmp / 'legacy.xrefine.json'
+        shutil.copyfile(project, legacy_project)
+        app.show('xrd')
+        app.on_file_drop([legacy_project])
+        self.assertEqual(app.current, 'rietveld')
+        self.assertEqual(view.vars['title'].get(), 'PbSO4 refinement')
+        app.show('xrd')
+        app.show('xrefine')
+        self.assertEqual(app.current, 'rietveld')
+        if callable(getattr(app.prefs, 'recent', None)):
+            recents = [Path(p).resolve() for p in app.prefs.recent('rietveld_projects')]
+            self.assertIn(project.resolve(), recents)
+            self.assertIn(legacy_project.resolve(), recents)
 
         for suffix in ('png', 'pdf', 'svg', 'tiff'):
             path = self.tmp / f'plot.{suffix}'
@@ -471,7 +485,7 @@ class XRefineGuiTests(unittest.TestCase):
         self.assertIn('_atom_site_fract_x', cif.read_text(encoding='utf-8'))
         files = view.export_results(self.tmp / 'results')
         self.assertEqual({Path(path).stem for path in files if Path(path).suffix == '.csv'}, {
-            'xrefine_summary_phases', 'xrefine_cells_atoms', 'xrefine_pattern_residuals', 'xrefine_bragg_reflections',
+            'rietveld_summary_phases', 'rietveld_cells_atoms', 'rietveld_pattern_residuals', 'rietveld_bragg_reflections',
         })
         self.assertTrue(all(Path(path).stat().st_size > 0 for path in files))
 
@@ -498,8 +512,8 @@ class XRefineGuiTests(unittest.TestCase):
 
         pattern_copy = self.tmp / 'mutable_pbso4.csv'
         shutil.copyfile(DEMO / 'PbSO4.csv', pattern_copy)
-        self.app.show('xrefine')
-        view = self.app.views['xrefine']
+        self.app.show('rietveld')
+        view = self.app.views['rietveld']
         self.assertTrue(view._import_files([pattern_copy, DEMO / 'PbSO4-Wyckoff.cif', DEMO / 'INST_XRY.PRM']))
         view._inputs['xmax'][1].set('70')
         self.assertTrue(view._apply_inputs(report=True))
@@ -507,7 +521,7 @@ class XRefineGuiTests(unittest.TestCase):
         self.wait(lambda: view._fit_stop is None, timeout=30)
         saved_rwp = view.result['metrics']['rwp']
         self.assertIsNotNone(view.project.get('last_result'))
-        project_file = self.tmp / 'stale_check.xrefine.json'
+        project_file = self.tmp / 'stale_check.rietveld.json'
         self.assertEqual(view.save_project(project_file), project_file)
 
         # Modify the underlying pattern on disk so the saved Rwp is stale.
@@ -536,7 +550,7 @@ class XRefineGuiTests(unittest.TestCase):
         self.assertAlmostEqual(float(rows[0]['rwp']), new_rwp, places=3)
 
     def test_two_phase_fit_shows_positive_wt_sigma(self):
-        from labstudio.xrefine import core
+        from labstudio.rietveld import core
 
         cif2 = self.tmp / 'KCl.cif'
         cif2.write_text(SECOND_HALIDE_CIF, encoding='utf-8')
@@ -553,8 +567,8 @@ class XRefineGuiTests(unittest.TestCase):
         lines = ['2theta,Yobs,Sigma'] + [f'{xv:.4f},{yv:.3f},{np.sqrt(yv):.3f}' for xv, yv in zip(x, y_obs)]
         pattern_path.write_text('\n'.join(lines) + '\n', encoding='utf-8')
 
-        self.app.show('xrefine')
-        view = self.app.views['xrefine']
+        self.app.show('rietveld')
+        view = self.app.views['rietveld']
         self.assertTrue(view._import_files([pattern_path, self.cif, cif2], fresh=True, wavelength=0.82656))
         view._inputs['wavelength1'][1].set('1.54056')
         self.assertTrue(view._apply_inputs(report=True))
@@ -588,9 +602,9 @@ class XRefineGuiTests(unittest.TestCase):
             with self.subTest(wavelength=raw):
                 self.app.show('xrd')
                 xrd.vars['wavelength'].set(raw)
-                xrd.send_to_xrefine()
-                self.assertEqual(self.app.current, 'xrefine')
-                view = self.app.views['xrefine']
+                xrd.send_to_rietveld()
+                self.assertEqual(self.app.current, 'rietveld')
+                view = self.app.views['rietveld']
                 inst = view.project['instrument']
                 self.assertAlmostEqual(inst['wavelength1'], lam1, places=5)
                 if lam2 is None:
@@ -599,7 +613,7 @@ class XRefineGuiTests(unittest.TestCase):
                     self.assertAlmostEqual(inst['wavelength2'], lam2, places=5)
                 self.assertAlmostEqual(inst['kalpha_ratio'], ratio, places=5)
 
-        view = self.app.views['xrefine']
+        view = self.app.views['rietveld']
         self.assertFalse(view.project['refine_instrument_uvw'])
         view._inputs['refine_instrument_uvw'][1].set(True)
         self.assertTrue(view._apply_inputs(report=True))
@@ -623,7 +637,7 @@ class XRefineGuiTests(unittest.TestCase):
         self.assertIn('FooParam', view.instrument_warning.get())
 
     def test_language_switch_during_fit_preserves_accepted_stages(self):
-        from labstudio.xrefine import core
+        from labstudio.rietveld import core
 
         view = self.demo()
         initial_rwp = view.result['metrics']['rwp']
@@ -657,14 +671,14 @@ class XRefineGuiTests(unittest.TestCase):
             finally:
                 release.set()
 
-        rebuilt = self.app.views['xrefine']
+        rebuilt = self.app.views['rietveld']
         self.assertEqual(get_language(), 'zh')
         self.assertEqual([item['stage'] for item in rebuilt.project['history']], ['S0', 'S1'])
         self.assertEqual(rebuilt.project['stage_cursor'], 2)
         self.assertLess(rebuilt.result['metrics']['rwp'], initial_rwp)
         self.assertNotEqual(rebuilt.project['phases'][0]['cell'], initial_cell)
         self.assertIsNone(rebuilt._fit_stop)
-        self.assertNotIn('xrefine_fit', self.app.tasks._tasks)
+        self.assertNotIn('rietveld_fit', self.app.tasks._tasks)
 
     def test_crystal_presets_drag_interactive_occupancy_and_narrow_150_layout(self):
         hex_cif = self.tmp / 'HexDisordered.cif'
@@ -672,8 +686,8 @@ class XRefineGuiTests(unittest.TestCase):
         mono_cif = self.tmp / 'MonoTest.cif'
         mono_cif.write_text(MONOCLINIC_CIF, encoding='utf-8')
 
-        self.app.show('xrefine')
-        view = self.app.views['xrefine']
+        self.app.show('rietveld')
+        view = self.app.views['rietveld']
         self.assertTrue(view._import_files([hex_cif, mono_cif]))
         view.switch_preview('crystal3d')
         self.wait(lambda: view._crystal_photo is not None)
@@ -700,7 +714,7 @@ class XRefineGuiTests(unittest.TestCase):
                         self.assertEqual(btn.cget('style'), 'PreviewTool.TButton')
 
         # Interactive fast render while dragging, full quality render on release
-        from labstudio.xrefine import structure3d
+        from labstudio.rietveld import structure3d
         calls = []
         real_render = structure3d.render_crystal_pil
 
@@ -747,8 +761,8 @@ class XRefineGuiTests(unittest.TestCase):
 
         self.app.show('xrd')
         self.app.on_file_drop([DEMO / 'INST_XRY.PRM', dummy_pdf])
-        self.assertEqual(self.app.current, 'xrefine')
-        view = self.app.views['xrefine']
+        self.assertEqual(self.app.current, 'rietveld')
+        view = self.app.views['rietveld']
         self.assertTrue(view.project['instrument']['calibrated'])
         self.assertIn('unsupported_card.pdf', self.app.status_var.get())
 
@@ -785,7 +799,7 @@ class XRefineGuiTests(unittest.TestCase):
             self.assertFalse(snap['pattern'][k].flags.writeable)
         self.app.change_language('zh')
         self.app.cancel_animations()
-        rebuilt = self.app.views['xrefine']
+        rebuilt = self.app.views['rietveld']
         for k, arr in orig_arrays.items():
             self.assertTrue(np.shares_memory(rebuilt.pattern[k], arr))
             self.assertFalse(rebuilt.pattern[k].flags.writeable)

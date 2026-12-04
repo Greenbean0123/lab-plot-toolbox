@@ -1,4 +1,4 @@
-"""Settings window, opened from the gear in the status bar (or Ctrl+, / ⌘,). Changes apply immediately."""
+"""Settings window, opened from the sidebar footer (or Ctrl+, / ⌘,). Every change applies immediately."""
 import os
 import subprocess
 import sys
@@ -8,7 +8,7 @@ from tkinter import ttk
 from .i18n import T, LANGUAGES, get_language, app_name
 from .paths import APP_VERSION, data_directory
 from .theme import SCALES
-from .widgets import section, hint, Form
+from .widgets import section, Form, Tooltip
 
 
 class SettingsWindow(tk.Toplevel):
@@ -21,12 +21,17 @@ class SettingsWindow(tk.Toplevel):
         self.transient(app)
         self.resizable(False, False)
         d, px = self.theme.d, self.theme.px
-        outer = ttk.Frame(self, style='Canvas.TFrame', padding=(d(20), d(18), d(20), d(16)))
+        outer = ttk.Frame(self, style='Canvas.TFrame', padding=(d(18), d(16), d(18), d(16)))
         outer.pack(fill='both', expand=True)
-        ttk.Label(outer, text=T('设置'), style='Title.TLabel').pack(anchor='w', pady=(0, d(12)))
+        head = ttk.Frame(outer, style='Canvas.TFrame')
+        head.pack(fill='x', padx=d(6), pady=(0, d(8)))
+        ttk.Label(head, text=T('设置'), style='Title.TLabel').pack(side='left')
+        ttk.Label(head, text=T('修改即时生效'), style='Sub.TLabel').pack(side='right', anchor='s', pady=(0, d(3)))
 
-        body = section(outer, T('外观'), first=True)
-        form = Form(body, self.theme, label_width=10)
+        # 1. Appearance & Language (compact grouped rows)
+        body = section(outer, T('外观与语言'), first=True,
+                       tip=T('切换语言会重新载入界面，已打开的数据和设置会自动保留。'))
+        form = Form(body, self.theme, label_width=13)
         track = ttk.Frame(form, style='CardTrack.TFrame', padding=d(3))
         self.mode_buttons = {}
         for i, (mode, label) in enumerate((('light', T('浅色')), ('dark', T('深色')))):
@@ -38,39 +43,49 @@ class SettingsWindow(tk.Toplevel):
         self.scale = tk.StringVar(self, value=self.theme.scale)
         box = form.combo(T('界面大小'), self.scale, SCALES)
         box.bind('<<ComboboxSelected>>', lambda e: self._on_scale())
-
-        body = section(outer, T('语言'))
-        form = Form(body, self.theme, label_width=10)
         self.language = tk.StringVar(self, value=LANGUAGES[get_language()])
-        box = form.combo('Language / 语言', self.language, LANGUAGES.values())
-        box.bind('<<ComboboxSelected>>', lambda e: self.change_language())
-        hint(body, T('切换语言会重新载入界面，已打开的数据和设置会自动保留。'))
+        lbox = form.combo('Language / 语言', self.language, LANGUAGES.values())
+        lbox.bind('<<ComboboxSelected>>', lambda e: self.change_language())
 
-        body = section(outer, T('更新'))
+        # 2. Updates & Data Storage (combined sleek row card)
+        body = section(outer, T('更新与存储'),
+                       tip=T('更新包经过数字签名验证，下载、安装和重启前都会先征求你的同意。偏好设置保存在下方目录，不会写入程序文件夹。'))
         updates = app.updates
-        self.update_status = ttk.Label(body, textvariable=updates.status, style='Muted.TLabel', wraplength=px(360), justify='left')
-        self.update_status.pack(fill='x')
-        row = ttk.Frame(body)
-        row.pack(fill='x', pady=(d(8), 0))
-        ttk.Button(row, text=T('检查更新'), width=0, command=lambda: updates.check(manual=True)).pack(side='left')
+        uform = Form(body, self.theme, label_width=13)
         self.auto_update = tk.BooleanVar(self, value=updates.automatic)
-        ttk.Checkbutton(row, text='  ' + T('启动时自动检查'), variable=self.auto_update,
-                        command=lambda: updates.set_automatic(self.auto_update.get())).pack(side='left', padx=(d(14), 0))
-        hint(body, T('更新包经过数字签名验证；下载、安装和重启前都会先征求你的同意。'))
+        uform.switch(T('启动时自动检查'), self.auto_update,
+                     command=lambda: updates.set_automatic(self.auto_update.get()))
+        urow = ttk.Frame(body)
+        urow.pack(fill='x', pady=(d(6), d(2)))
+        self.update_status = ttk.Label(urow, textvariable=updates.status, style='Hint.TLabel',
+                                       wraplength=px(240), justify='left')
+        self.update_status.pack(side='left', fill='x', expand=True, padx=(0, d(10)))
+        ttk.Button(urow, text=T('检查更新'), width=0, command=lambda: updates.check(manual=True)).pack(side='right')
 
-        body = section(outer, T('数据存储'))
-        self.path_label = ttk.Label(body, text=str(data_directory()), style='Muted.TLabel', wraplength=px(360), justify='left')
-        self.path_label.pack(fill='x')
-        ttk.Button(body, text=T('打开文件夹'), width=0, command=self.open_data).pack(anchor='w', pady=(d(8), 0))
-        hint(body, T('偏好设置和启动数据保存在这里，不会写入程序文件夹。'))
+        ttk.Frame(body, style='Divider.TFrame', height=1).pack(fill='x', pady=d(10))
 
-        body = section(outer, T('关于'))
-        ttk.Label(body, text=f'{app_name()}  ·  {T("版本 {version}").format(version=APP_VERSION)}', style='Section.TLabel').pack(anchor='w')
-        hint(body, T('整合 XRD、XRefine、TEM、UV-Vis 与 NMR，涵盖科研制图、粉末精修与 3D 晶体查看（Greenbean0123）。MIT 许可证。'))
+        srow = ttk.Frame(body)
+        srow.pack(fill='x')
+        data_path = str(data_directory())
+        sinfo = ttk.Frame(srow)
+        sinfo.pack(side='left', fill='x', expand=True, padx=(0, d(10)))
+        ttk.Label(sinfo, text=T('数据目录'), style='Muted.TLabel').pack(anchor='w')
+        self.path_label = ttk.Label(sinfo, text=data_path, style='MonoSmall.TLabel',
+                                    wraplength=px(240), justify='left')
+        self.path_label.pack(anchor='w', pady=(d(2), 0))
+        Tooltip(self.path_label, data_path, side='top')
+        ttk.Button(srow, text=' ' + T('打开'), width=0, image=self.theme.icon('folder'), compound='left',
+                   command=self.open_data).pack(side='right', anchor='center')
 
-        bottom = ttk.Frame(outer, style='Canvas.TFrame')
-        bottom.pack(fill='x', pady=(d(6), 0))
-        ttk.Button(bottom, text=T('完成'), width=0, style='HeadAccent.TButton', command=self.destroy).pack(side='right')
+        # 3. Minimal About strip
+        about = section(outer, T('关于'))
+        arow = ttk.Frame(about)
+        arow.pack(fill='x')
+        ttk.Label(arow, text=app_name(), style='TLabel', font=self.theme.fonts['bold']).pack(side='left')
+        ttk.Label(arow, text=f'v{APP_VERSION}  ·  MIT', style='MonoSmall.TLabel').pack(side='right')
+        ttk.Label(about, text=T('XRD · Rietveld · TEM · UV-Vis · NMR  (Greenbean0123)'),
+                  style='Hint.TLabel', wraplength=px(360), justify='left').pack(anchor='w', pady=(d(4), 0))
+
         self.bind('<Escape>', lambda e: self.destroy())
         self._unsub_theme = self.theme.subscribe(self.paint, owner=self)
         self.paint()
@@ -90,8 +105,8 @@ class SettingsWindow(tk.Toplevel):
     def _on_scale(self):
         self.app.set_scale(self.scale.get())
         if self.winfo_exists():
-            self.update_status.configure(wraplength=self.theme.px(360))
-            self.path_label.configure(wraplength=self.theme.px(360))
+            self.update_status.configure(wraplength=self.theme.px(240))
+            self.path_label.configure(wraplength=self.theme.px(240))
             self._fit_geometry()
 
     def paint(self):

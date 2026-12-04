@@ -12,16 +12,27 @@ from PIL import Image, ImageTk
 
 from .async_tasks import TaskRunner
 from .dnd import enable_file_drop
+from . import paths as _paths
 from .paths import APP_VERSION, ASSETS, Preferences
 from . import state_sync
 from .theme import Theme
-from .widgets import install_wheel_router, Tooltip, DropBanner
+from .widgets import install_wheel_router, Tooltip, DropBanner, ShortcutDialog
 from .i18n import T, LANGUAGES, app_name, get_language, set_language
 
-NAV_GLIDE_MS = 180  # accent bar glide (tool switches move it at once, before the page swap)
-SIDEBAR_SLIDE_MS = 240  # sidebar collapse / expand
+NAV_GLIDE_MS = 180  # kept for backward compatibility
+SIDEBAR_SLIDE_MS = 220  # sidebar collapse / expand
 _WIN32_USER32 = None
 _UNDO_EXCLUDED_CLASSES = ('TEntry', 'TSpinbox', 'Invalid.TEntry', 'Invalid.TSpinbox', 'TCombobox', 'Entry', 'Text')
+
+
+def _canonical_tool(key):
+    helper = getattr(_paths, 'canonical_tool', None)
+    if callable(helper):
+        return helper(key)
+    if not key:
+        return None
+    norm = str(key).strip().lower()
+    return 'rietveld' if norm == 'xrefine' else norm
 
 
 def _win32_user32():
@@ -41,7 +52,7 @@ def _win32_user32():
 TOOLS = [
     # key, nav label, nav caption, module, class
     ('xrd', 'XRD', '堆叠图谱 · 标准卡片', 'labstudio.xrd.view', 'XRDView'),
-    ('xrefine', 'XRefine', '结构精修 · 定量物相', 'labstudio.xrefine.view', 'XRefineView'),
+    ('rietveld', 'Rietveld', '粉末精修 · 定量物相', 'labstudio.rietveld.view', 'RietveldView'),
     ('tem', 'TEM', '标尺 · 粒径分布', 'labstudio.tem.view', 'TEMView'),
     ('uvvis', 'UV-Vis', '吸收光谱 · 归一化', 'labstudio.uvvis.view', 'UVVisView'),
     ('nmr', 'NMR', '堆叠谱图 · 自动定标', 'labstudio.nmr.view', 'NMRView'),
@@ -103,13 +114,14 @@ class LabStudio(tk.Tk):
             self.bind_all(f'{mod}s>', lambda e: self.shortcut('shortcut_save'))
             self.bind_all(f'{mod}Shift-KeyPress-C>', lambda e: self.shortcut('copy_image'))
             self.bind_all(f'{mod}comma>', self.open_settings)
+            self.bind_all(f'{mod}slash>', self.open_shortcuts)
             self.bind_all(f'{mod}z>', self._shortcut_undo)
             self.bind_all(f'{mod}y>', self._shortcut_redo)
             self.bind_all(f'{mod}Z>', self._shortcut_redo)
+            for idx, (tool_key, *_) in enumerate(TOOLS, 1):
+                self.bind_all(f'{mod}Key-{idx}>', lambda e, k=tool_key: self.show(k))
         if sys.platform == 'darwin':
             self.bind_all('<Command-r>', lambda e: self.shortcut('shortcut_refresh'))
-            for idx, (tool_key, *_) in enumerate(TOOLS, 1):
-                self.bind_all(f'<Command-Key-{idx}>', lambda e, k=tool_key: self.show(k))
         self.bind_all('<F5>', lambda e: self.shortcut('shortcut_refresh'))
         self.report_callback_exception = self.callback_error
         self.deiconify()
@@ -133,9 +145,9 @@ class LabStudio(tk.Tk):
             return
         self._icon_scale_key = key
         if 'app' in self._icon_sources:
-            bs = self.theme.px(28)
+            bs = self.theme.px(24)
             self.icons['brand'] = ImageTk.PhotoImage(self._icon_sources['app'].resize((bs, bs), Image.Resampling.LANCZOS), master=self)
-        icon_size = self.theme.px(26)
+        icon_size = self.theme.px(22)
         for tool_key, *_ in TOOLS:
             if tool_key in self._icon_sources:
                 self.icons[tool_key] = ImageTk.PhotoImage(
@@ -148,7 +160,8 @@ class LabStudio(tk.Tk):
             if self._sidebar_job is None:
                 self.build_sidebar(animate=False)
         else:
-            self.move_indicator(animate=False)
+            self.highlight_nav(animate=False)
+            self._sync_sidebar_dock()
 
     # ---------- layout ----------
     def build(self):
@@ -159,6 +172,7 @@ class LabStudio(tk.Tk):
         self.sidebar_space = ttk.Frame(self, style='Canvas.TFrame', width=1)
         self.sidebar_space.pack(side='left', fill='y')
         self.sidebar_space.pack_propagate(False)
+        ttk.Frame(self, style='Divider.TFrame', width=1).pack(side='left', fill='y')
         self.sidebar = ttk.Frame(self, style='Sidebar.TFrame')
         self.sidebar_inner, self._sidebar_width, self._sidebar_job = None, 0, None
         self._swap_job = None
@@ -171,23 +185,15 @@ class LabStudio(tk.Tk):
         self.main = main
         self.status_var = tk.StringVar(self, value=T('就绪'))
         status_row = ttk.Frame(main, style='Canvas.TFrame')
-        status_row.pack(side='bottom', fill='x', padx=(0, pad(10)))
-        ttk.Frame(main, style='Divider.TFrame', height=1).pack(side='bottom', fill='x', padx=pad(16))
+        status_row.pack(side='bottom', fill='x', padx=(0, pad(12)))
+        ttk.Frame(main, style='Divider.TFrame', height=1).pack(side='bottom', fill='x')
         self.status_dot = ttk.Label(status_row, text='●', style='Dot.TLabel')
         self.status_dot.pack(side='left')
         self.status_label = ttk.Label(status_row, textvariable=self.status_var, style='Status.TLabel', anchor='w')
         self.status_label.pack(side='left', fill='x', expand=True)
-        # Settings live in the bottom-right corner: always reachable, out of the way.
-        gear = ttk.Button(status_row, text=' ' + T('设置'), width=0, image=self.theme.icon('gear'), compound='left',
-                          style='PreviewTool.TButton', command=self.open_settings)
-        gear.pack(side='right', pady=pad(3))
         # Shown only when a newer signed release is available.
         self.update_button = ttk.Button(status_row, width=0, style='HeadAccent.TButton', command=lambda: self.updates.install())
-        self.update_anchor = gear
         self.show_update_button(self.updates.release)
-        shortcut_text = (T('⌘O 打开 · ⌘S 保存或导出 · ⌘R 刷新预览') if sys.platform == 'darwin'
-                         else T('Ctrl+O 打开 · Ctrl+S 保存或导出 · F5 刷新预览'))
-        ttk.Label(status_row, text=shortcut_text, style='Status.TLabel').pack(side='right', padx=pad(0, 6))
         self.stage = ttk.Frame(main, style='Canvas.TFrame')
         self.stage.pack(fill='both', expand=True)
         self.stage.rowconfigure(0, weight=1)
@@ -195,8 +201,14 @@ class LabStudio(tk.Tk):
         self.drop_banner = DropBanner(main, self.theme)
         self.sidebar.lift()
 
+    def _sync_sidebar_dock(self):
+        btn = getattr(self, 'theme_toggle_button', None)
+        if btn is not None and btn.winfo_exists():
+            icon_key = 'side.sun' if self.theme.mode == 'dark' else 'side.moon'
+            btn.configure(image=self.theme.icon(icon_key))
+
     def build_sidebar(self, animate=False):
-        """Expanded: icon, name and caption. Collapsed: icons only, names shown as tooltips."""
+        """Compact monochrome sidebar: single-line tool rows with vector icons and a bottom utility dock."""
         pad, expanded = self.theme.pad, self.sidebar_expanded
         self._ensure_scaled_icons()
         # Each layout gets its own overlay window, so the old and new sidebars can slide over one another.
@@ -204,43 +216,70 @@ class LabStudio(tk.Tk):
         overlay = ttk.Frame(self, style='Sidebar.TFrame') if old_overlay is not None else self.sidebar
         inner = ttk.Frame(overlay, style='Sidebar.TFrame')
         self.nav_buttons = {}
+        self.nav_indicator = None
         self._indicator_y, self._indicator_job = None, None
-        top = ttk.Frame(inner, style='Sidebar.TFrame', padding=pad(20, 22, 12, 22) if expanded else pad(12, 18, 12, 18))
+        top = ttk.Frame(inner, style='Sidebar.TFrame', padding=pad(16, 18, 10, 16) if expanded else pad(10, 16, 10, 14))
         top.pack(fill='x')
         toggle = ttk.Button(top, width=0, image=self.theme.icon('side.collapse' if expanded else 'side.expand'),
                             style='SideToggle.TButton', command=self.toggle_sidebar)
         Tooltip(toggle, T('收起侧栏') if expanded else T('展开侧栏'))
         if expanded:
-            toggle.pack(side='right', anchor='n', padx=(pad(8)[0], 0))
+            toggle.pack(side='right', anchor='center', padx=(pad(4)[0], 0))
             if 'brand' in self.icons:
-                ttk.Label(top, image=self.icons['brand'], style='Brand.TLabel').pack(side='left', padx=pad(0, 10))
+                ttk.Label(top, image=self.icons['brand'], style='Brand.TLabel').pack(side='left', padx=pad(0, 8))
             names = ttk.Frame(top, style='Sidebar.TFrame')
             names.pack(side='left', fill='x', expand=True)
             ttk.Label(names, text=app_name(), style='Brand.TLabel').pack(anchor='w')
-            version = f'Lab Plot Toolbox  {APP_VERSION}' if get_language() == 'zh' else f'v{APP_VERSION}'
-            ttk.Label(names, text=version, style='SidebarMuted.TLabel').pack(anchor='w')
-            ttk.Label(inner, text=T('工具'), style='SidebarMuted.TLabel', padding=pad(24, 0, 0, 8)).pack(fill='x')
+            ttk.Label(names, text=f'v{APP_VERSION}', style='SidebarMuted.TLabel').pack(anchor='w')
+            ttk.Label(inner, text=T('工具'), style='SidebarMuted.TLabel', padding=pad(20, 6, 0, 6)).pack(fill='x')
         else:
             if 'brand' in self.icons:
-                ttk.Label(top, image=self.icons['brand'], style='Brand.TLabel').pack(pady=pad(0, 12))
+                ttk.Label(top, image=self.icons['brand'], style='Brand.TLabel').pack(pady=pad(0, 10))
             toggle.pack()
         for key, label, caption, _, _ in TOOLS:
             if expanded:
-                button = ttk.Button(inner, text=f'  {label}\n  {T(caption)}', width=0, image=self.icons.get(key),
+                button = ttk.Button(inner, text=f'  {label}', width=0, image=self.theme.icon(f'nav.{key}'),
                                     compound='left', style='Nav.TButton', command=lambda k=key: self.show(k))
             else:
-                button = ttk.Button(inner, width=0, image=self.icons.get(key), style='NavIcon.TButton',
+                button = ttk.Button(inner, width=0, image=self.theme.icon(f'nav.{key}'), style='NavIcon.TButton',
                                     command=lambda k=key: self.show(k))
-                Tooltip(button, f'{label} · {T(caption)}')
-            button.pack(fill='x', padx=pad(12) if expanded else pad(10), pady=pad(2))
-            button.bind('<Configure>', lambda e: self._indicator_job is None and self.move_indicator(animate=False), add='+')
+            Tooltip(button, f'{label} · {T(caption)}')
+            button.pack(fill='x', padx=pad(10) if expanded else pad(8), pady=pad(1))
             self.nav_buttons[key] = button
-        # Accent bar that glides to the selected tool.
-        self.nav_indicator = tk.Frame(inner, background=self.theme.c['accent'], width=self.theme.d(3), height=1)
+
+        # Bottom utility dock: Settings, one-click Light/Dark toggle, and keyboard shortcuts.
+        dock = ttk.Frame(inner, style='Sidebar.TFrame')
+        dock.pack(side='bottom', fill='x', pady=pad(0, 10))
+        ttk.Frame(dock, style='Divider.TFrame', height=1).pack(fill='x', padx=pad(12 if expanded else 10), pady=pad(0, 8))
+        theme_icon = self.theme.icon('side.sun' if self.theme.mode == 'dark' else 'side.moon')
+        if expanded:
+            row = ttk.Frame(dock, style='Sidebar.TFrame', padding=pad(10, 0, 10, 0))
+            row.pack(fill='x')
+            gear = ttk.Button(row, text='  ' + T('设置'), width=0, image=self.theme.icon('side.gear'), compound='left',
+                              style='Nav.TButton', command=self.open_settings)
+            gear.pack(side='left', fill='x', expand=True)
+            Tooltip(gear, T('设置') + ('  (⌘,)' if sys.platform == 'darwin' else '  (Ctrl+,)'))
+            kbd = ttk.Button(row, width=0, image=self.theme.icon('side.keyboard'),
+                             style='SideToggle.TButton', command=self.open_shortcuts)
+            kbd.pack(side='right', padx=(pad(2)[0], 0))
+            Tooltip(kbd, T('快捷键') + ('  (⌘/)' if sys.platform == 'darwin' else '  (Ctrl+/)'))
+            tbtn = ttk.Button(row, width=0, image=theme_icon, style='SideToggle.TButton', command=self.toggle_theme)
+            tbtn.pack(side='right', padx=(pad(2)[0], 0))
+            Tooltip(tbtn, T('切换深色 / 浅色外观'))
+        else:
+            tbtn = ttk.Button(dock, width=0, image=theme_icon, style='NavIcon.TButton', command=self.toggle_theme)
+            tbtn.pack(fill='x', padx=pad(8), pady=pad(1))
+            Tooltip(tbtn, T('切换深色 / 浅色外观'))
+            gear = ttk.Button(dock, width=0, image=self.theme.icon('side.gear'), style='NavIcon.TButton',
+                              command=self.open_settings)
+            gear.pack(fill='x', padx=pad(8), pady=pad(1))
+            Tooltip(gear, T('设置'))
+        self.settings_button = gear
+        self.theme_toggle_button = tbtn
         self.sidebar_inner = inner
-        self.highlight_nav()
+        self.highlight_nav(animate=False)
         self.update_idletasks()
-        width = inner.winfo_reqwidth()
+        width = max(inner.winfo_reqwidth(), self.theme.px(184)) if expanded else max(inner.winfo_reqwidth(), self.theme.px(58))
         start = self._sidebar_width or width
         inner.place(x=0, y=0, relheight=1, width=width)
 
@@ -292,42 +331,17 @@ class LabStudio(tk.Tk):
     def highlight_nav(self, animate=True):
         expanded = self.sidebar_expanded
         for key, button in self.nav_buttons.items():
+            if not button.winfo_exists():
+                continue
             active = key == self.current
-            button.configure(style=('NavActive.TButton' if active else 'Nav.TButton') if expanded else
-                             ('NavIconActive.TButton' if active else 'NavIcon.TButton'))
-        self.move_indicator(animate=animate)
+            button.configure(
+                image=self.theme.icon(f'nav.{key}.active' if active else f'nav.{key}'),
+                style=('NavActive.TButton' if active else 'Nav.TButton') if expanded else
+                      ('NavIconActive.TButton' if active else 'NavIcon.TButton'))
 
     def move_indicator(self, animate=True):
-        indicator = getattr(self, 'nav_indicator', None)
-        if indicator is None or not indicator.winfo_exists():
-            return
-        indicator.configure(background=self.theme.c['accent'])
-        button = self.nav_buttons.get(self.current)
-        if button is None or button.winfo_height() <= 1:
-            indicator.place_forget()
-            return
-        height = round(button.winfo_height() * 0.46)
-        x = button.winfo_x() + self.theme.d(2)
-        target = button.winfo_y() + (button.winfo_height() - height) / 2
-        if self._indicator_job is not None:
-            self.after_cancel(self._indicator_job)
-            self._indicator_job = None
-        start = self._indicator_y
-        if not animate or start is None or not indicator.winfo_ismapped():
-            self._indicator_y = target
-            indicator.place(x=x, y=target, height=height)
-            indicator.lift()
-            return
-        import time
-        began = time.perf_counter()
-
-        def step():
-            t = min(1.0, (time.perf_counter() - began) * 1000 / NAV_GLIDE_MS)
-            self._indicator_y = start + (target - start) * (1 - (1 - t) ** 3)
-            if indicator.winfo_exists():
-                indicator.place(x=x, y=self._indicator_y, height=height)
-            self._indicator_job = self.after(10, step) if t < 1 else None
-        step()
+        """Retained as a safe no-op: active state is communicated cleanly by the raised pill alone."""
+        self._indicator_job = None
 
     def _instantiate_view(self, spec):
         key, _, _, module_name, class_name = spec
@@ -386,9 +400,20 @@ class LabStudio(tk.Tk):
             return
         if release:
             button.configure(text=T('更新到 {version}').format(version=release['version']))
-            button.pack(side='right', padx=self.theme.pad(0, 8), pady=self.theme.pad(3), before=self.update_anchor)
+            button.pack(side='right', padx=self.theme.pad(0, 4), pady=self.theme.pad(2))
         else:
             button.pack_forget()
+
+    def toggle_theme(self, _=None):
+        self.set_theme('light' if self.theme.mode == 'dark' else 'dark')
+
+    def open_shortcuts(self, _=None):
+        window = getattr(self, 'shortcuts_window', None)
+        if window is not None and window.winfo_exists():
+            window.lift()
+            window.focus_set()
+            return
+        self.shortcuts_window = ShortcutDialog(self)
 
     def open_settings(self, _=None):
         window = getattr(self, 'settings_window', None)
@@ -401,6 +426,7 @@ class LabStudio(tk.Tk):
 
     # ---------- navigation ----------
     def show(self, key):
+        key = _canonical_tool(key)
         if key not in {t[0] for t in TOOLS}:
             key = TOOLS[0][0]
         if key == self.current:
@@ -510,11 +536,13 @@ class LabStudio(tk.Tk):
             view.redo()
             return 'break'
 
-    def send_to_xrefine(self, sample_path, cif_paths=(), wavelength=None):
-        self.show('xrefine')
-        view = self.views.get('xrefine')
+    def send_to_rietveld(self, sample_path, cif_paths=(), wavelength=None):
+        self.show('rietveld')
+        view = self.views.get('rietveld')
         if view is not None:
             view.load_from_xrd(sample_path, cif_paths, wavelength=wavelength)
+
+    send_to_xrefine = send_to_rietveld
 
     # ---------- drag and drop ----------
     def on_file_drag_state(self, active, x_root=None, y_root=None):
@@ -541,12 +569,12 @@ class LabStudio(tk.Tk):
         if not paths:
             return
         if any(p.is_file() and (p.suffix.lower() in {'.instprm', '.prm', '.xye', '.xra'}
-                               or p.name.lower().endswith('.xrefine.json')) for p in paths):
-            self.show('xrefine')
-            xrefine_view = self.views.get('xrefine')
-            if self._dispatch_view_drop(xrefine_view, paths, x_root, y_root):
+                               or p.name.lower().endswith(('.rietveld.json', '.xrefine.json'))) for p in paths):
+            self.show('rietveld')
+            rietveld_view = self.views.get('rietveld')
+            if self._dispatch_view_drop(rietveld_view, paths, x_root, y_root):
                 return
-            if xrefine_view is None:
+            if rietveld_view is None:
                 names = ', '.join(p.name for p in paths[:3]) + ('…' if len(paths) > 3 else '')
                 self.status(T('当前工具不支持拖入的文件格式：{names}').format(names=names), 'error')
             return

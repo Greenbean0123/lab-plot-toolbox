@@ -1,4 +1,4 @@
-"""Native constant-wavelength powder diffraction and staged least-squares refinement."""
+"""Native Rietveld refinement of constant-wavelength powder diffraction data."""
 from __future__ import annotations
 
 import csv
@@ -12,7 +12,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from functools import lru_cache
 from hashlib import sha256
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from tempfile import TemporaryDirectory
 from threading import Lock
 from uuid import uuid4
@@ -22,6 +22,7 @@ import numpy as np
 from matplotlib.figure import Figure
 
 from ..paths import DEMO_DATA, atomic_write_text, decode_text
+from . import LEGACY_PROJECT_SUFFIXES, PROJECT_SUFFIX, PROJECT_SUFFIXES, is_project_file
 
 
 MODEL_VERSION = 2
@@ -482,7 +483,7 @@ def default_project() -> dict:
 
 
 def demo_project() -> dict:
-    demo = DEMO_DATA / 'xrefine'
+    demo = DEMO_DATA / 'rietveld'
     phase = load_cif_phase(demo / 'PbSO4-Wyckoff.cif')
     for atom in phase['atoms']:
         atom.update(refine_xyz=True, refine_uiso=True)
@@ -524,12 +525,23 @@ def load_project_file(path) -> dict:
     path = Path(path).expanduser().resolve()
     loaded = json.loads(path.read_text(encoding='utf-8-sig'))
     if not isinstance(loaded, dict) or loaded.get('version') != 1 or not isinstance(loaded.get('phases'), list):
-        raise ValueError(f'{path.name}: unsupported XRefine project format')
+        raise ValueError(f'{path.name}: unsupported Rietveld project format')
     project = default_project()
     project.update(loaded)
     for settings in ('instrument', 'background'):
         project[settings] = dict(default_project()[settings], **project[settings])
-    _project_paths(project, lambda value: str((path.parent / Path(value).expanduser()).resolve()))
+
+    def resolve(value):
+        source = (path.parent / Path(value).expanduser()).resolve()
+        if not source.exists():
+            for candidate in (source, PureWindowsPath(value)):
+                if tuple(part.lower() for part in candidate.parts[-3:-1]) == ('demo-data', 'xrefine'):
+                    demo = DEMO_DATA / 'rietveld' / candidate.name
+                    if demo.is_file():
+                        return str(demo.resolve())
+        return str(source)
+
+    _project_paths(project, resolve)
     return project
 
 
@@ -1639,6 +1651,44 @@ def run_refinement(project: dict, pattern: dict | None = None, mode: str = 'auto
     return best, result
 
 
+def summarize_fit_quality(project: dict, eval_result: dict | None) -> dict:
+    if eval_result is None:
+        return dict(level='idle', summary_key='等待导入数据', advice_key='', hit_limit_stages=[], zero_shift_large=False)
+
+    rwp = float(eval_result['metrics']['rwp'])
+    history = project.get('history', [])
+    hit_limit_stages = [item['stage'] for item in history if item.get('hit_limit')]
+    instrument = project.get('instrument') or {}
+    zero_shift = abs(float(instrument.get('zero_shift', instrument.get('zero', 0.0)) or 0.0))
+    zero_shift_large = zero_shift >= 0.25
+    calibrated = bool(instrument.get('calibrated', False))
+
+    if rwp < 6.0:
+        level, summary_key = 'excellent', '拟合优秀'
+    elif rwp < 10.0:
+        level, summary_key = 'good', '拟合良好'
+    elif rwp < 18.0:
+        level, summary_key = 'fair', '拟合一般'
+    else:
+        level, summary_key = 'poor', '偏差较大'
+
+    if not history:
+        advice_key = '点击「开始精修」执行分阶段自动拟合。'
+    elif hit_limit_stages:
+        advice_key = '部分阶段达到最大迭代步数，可点击「单步阶段」继续收敛。'
+    elif zero_shift_large:
+        advice_key = '零点偏移偏大，请核对仪器波长或样品高度位移。'
+    elif not calibrated and rwp >= 10.0:
+        advice_key = '当前未加载 .instprm 仪器参数，导入标定文件可改善峰形。'
+    elif rwp >= 18.0:
+        advice_key = '建议检查物相 CIF 是否缺失杂质相、或调整背景阶数与排除区间。'
+    else:
+        advice_key = '收敛稳定，可导出精修图、CIF 与定量结果表。'
+
+    return dict(level=level, summary_key=summary_key, advice_key=advice_key, hit_limit_stages=hit_limit_stages,
+                zero_shift_large=zero_shift_large)
+
+
 def make_rietveld_figure(project: dict, eval_result: dict, fig=None, subtract_bkg: bool = False,
                          show_phase_curves: bool = False, zoom_range: tuple[float, float] | None = None,
                          title: str = '', width_cm: float = 18.0, height_cm: float = 11.5,
@@ -1660,9 +1710,9 @@ def make_rietveld_figure(project: dict, eval_result: dict, fig=None, subtract_bk
     diff = fig.add_subplot(layout[2], sharex=main)
     background = eval_result['y_bkg']
     baseline = background if subtract_bkg else 0
-    main.plot(x, eval_result['y_obs'] - baseline, linestyle='none', marker='o', markersize=2.6,
-              markeredgewidth=0.55, markeredgecolor='#25436d', markerfacecolor='none', label='Observed')
-    main.plot(x, eval_result['y_calc'] - baseline, color='#b93c41', linewidth=0.95, label='Calculated')
+    main.plot(x, eval_result['y_obs'] - baseline, linestyle='none', marker='o', markersize=2.5,
+              markeredgewidth=0.6, markeredgecolor='#25436d', markerfacecolor='none', label='Observed')
+    main.plot(x, eval_result['y_calc'] - baseline, color='#b93c41', linewidth=1.05, label='Calculated')
     main.plot(x, background - baseline, color='#63717e', ls='--', lw=0.8, label='Background')
     observed_info = eval_result['metrics']
     info = [f'$R_{{wp}}$ {observed_info["rwp"]:.2f}%']
@@ -1692,20 +1742,24 @@ def make_rietveld_figure(project: dict, eval_result: dict, fig=None, subtract_bk
         main.set_ylim(ylo, yhi + 0.14 * max(1.0, yhi - ylo))
     main.legend(loc='upper left', frameon=False, fontsize=0.8 * font_size, markerscale=1.4)
     main.text(0.985, 0.965, '\n'.join(info), transform=main.transAxes, ha='right', va='top',
-              fontsize=0.86 * font_size, bbox=dict(facecolor='white', edgecolor='#cbd2da', alpha=0.9, pad=5))
+              fontsize=0.86 * font_size, linespacing=1.35,
+              bbox=dict(boxstyle='round,pad=0.45,rounding_size=0.12', facecolor='white', edgecolor='#d4d4cf',
+                        linewidth=0.75, alpha=0.92))
     if title:
         main.set_title(title, fontsize=1.15 * font_size)
     main.set_ylabel('Intensity (counts)', fontsize=font_size)
     diff.plot(x, eval_result['y_diff'], color='#3c627f', lw=0.8)
-    diff.axhline(0, color='#63717e', ls='--', lw=0.65)
+    diff.axhline(0, color='#63717e', ls='--', lw=0.65, alpha=0.65)
     diff.set_ylabel('Difference', fontsize=0.86 * font_size)
     diff.set_xlabel(r'$2\theta$ (degrees)', fontsize=font_size)
     ticks.set_ylim(-0.5, max(0.5, len(phases) - 0.5))
     ticks.set_axis_off()
     for ax in (main, diff):
-        ax.tick_params(axis='both', labelsize=0.86 * font_size, direction='in')
+        for spine in ax.spines.values():
+            spine.set_linewidth(0.8)
+        ax.tick_params(axis='both', labelsize=0.86 * font_size, direction='in', width=0.7, length=3.2)
         for lo, hi in _regions(project):
-            ax.axvspan(lo, hi, color='#9aa3ad', alpha=0.18, linewidth=0, zorder=0)
+            ax.axvspan(lo, hi, facecolor='#9aa3ad', edgecolor='none', alpha=0.12, linewidth=0, zorder=0)
     main.tick_params(axis='x', labelbottom=False)
     diff.set_xlim(*(zoom_range or (x[0], x[-1])))
     fig.subplots_adjust(left=0.13, right=0.82 if phases else 0.97, top=0.91 if title else 0.97, bottom=0.12)
@@ -1757,10 +1811,10 @@ def _csv_text(header, rows):
     return stream.getvalue()
 
 
-def export_results_bundle(project: dict, eval_result: dict, out_dir, prefix: str = 'xrefine') -> list[str]:
+def export_results_bundle(project: dict, eval_result: dict, out_dir, prefix: str = 'rietveld') -> list[str]:
     out = Path(out_dir).expanduser().resolve()
     out.mkdir(parents=True, exist_ok=True)
-    prefix = _file_stem(prefix, 'xrefine')
+    prefix = _file_stem(prefix, 'rietveld')
     metrics = eval_result['metrics']
     phases = [p for p in project['phases'] if p['enabled']]
     summary, parameters = [], []

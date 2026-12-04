@@ -134,11 +134,17 @@ class XRDView(ttk.Frame):
         self.loaded_defaults = False
         self.startup_ids = set()
         self.startup_folder = default_startup_folder(self.prefs)
-        layout = ToolLayout(self, self.theme, T('XRD 堆叠图谱'), T('样品图谱与标准卡片 (PDF / CIF / XY / CSV) 上下堆叠对照'))
-        layout.action(T('导出数据…'), self.export_processed)
-        layout.action(T('导出图片…'), self.export_image, accent=True)
-        layout.action(T('复制图片'), self.copy_image)
-        layout.action(T('刷新预览'), lambda: self.draw())
+        layout = ToolLayout(self, self.theme, T('XRD 堆叠图谱'), T('样品图谱与标准卡片上下堆叠对照'))
+        self.export_image_btn = layout.action(T('导出图片'), self.export_image, accent=True)
+        self.export_data_btn = layout.action(T('导出数据'), self.export_processed)
+        layout.menu_action('', lambda: [
+            (T('刷新预览'), lambda: self.draw()),
+            (T('复制图片'), self.copy_image, bool(self.layers)),
+            None,
+            (T('加载示例数据（合成数据）'), self.load_demo),
+        ], icon='more', tooltip=T('更多操作'))
+        self.export_image_btn.state(['disabled'])
+        self.export_data_btn.state(['disabled'])
         self.pages = Segmented(layout.controls, self.theme)
         self.pages.pack(fill='both', expand=True)
         self.build_layers(self.pages.add(T('图层')))
@@ -154,15 +160,16 @@ class XRDView(ttk.Frame):
     def build_layers(self, page):
         d, px = self.theme.d, self.theme.px
         self._syncing_inspector = False
-        body = section(page, T('图层（从上到下即出图顺序）'), first=True)
+        body = section(page, T('图层'), first=True,
+                       tip=T('从上到下即出图顺序。拖动行调整顺序；单击左侧色块改色，单击「显示」切换显隐，双击名称重命名，右键打开菜单。支持含或不含背景列 (Bkg) 的双列/三列数据。'))
 
         # Primary add / zone-drop buttons
         add_row = ttk.Frame(body)
         add_row.pack(fill='x', pady=(0, d(8)))
-        self.add_sample_btn = ttk.Button(add_row, text=T('添加样品图谱…'), width=0, style='Accent.TButton',
+        self.add_sample_btn = ttk.Button(add_row, text=T('添加样品图谱'), width=0, style='SoftAccent.TButton',
                                          command=lambda: self.add('sample'))
         self.add_sample_btn.grid(row=0, column=0, sticky='ew', padx=(0, d(6)))
-        self.add_card_btn = ttk.Button(add_row, text=T('添加标准卡片…'), width=0,
+        self.add_card_btn = ttk.Button(add_row, text=T('添加标准卡片'), width=0,
                                        command=lambda: self.add('card'))
         self.add_card_btn.grid(row=0, column=1, sticky='ew')
         add_row.columnconfigure(0, weight=1, uniform='xrd_add')
@@ -197,9 +204,9 @@ class XRDView(ttk.Frame):
         scroll.pack(side='right', fill='y')
         self.layers_dropzone = DropZone(
             frame, self.theme,
-            T('将样品图谱 (CSV / TXT / DAT) 或标准卡片 (PDF / CIF / XY) 拖入此处'),
-            T('也可点击上方按钮选择文件'),
-            command=lambda: self.add('sample'), height=150)
+            T('拖入图谱或标准卡片'),
+            '',
+            command=lambda: self.add('sample'), height=120)
         self.layers_dropzone.place(relx=0, rely=0, relwidth=1, relheight=1)
 
         self.tree.bind('<<TreeviewSelect>>', lambda e: self._sync_layer_inspector())
@@ -248,7 +255,6 @@ class XRDView(ttk.Frame):
             btn.grid(row=0, column=col_idx, sticky='ew', padx=(0 if col_idx == 1 else d(6), 0))
             style_row.columnconfigure(col_idx, weight=1, uniform='xrd_style')
 
-        hint(body, T('拖动行调整顺序；单击左侧色块改色，单击「显示」切换显隐，双击名称重命名，右键打开菜单。支持含或不含背景列 (Bkg) 的双列/三列数据。'))
         self._sync_layer_inspector()
 
     # ---------- page: layout ----------
@@ -279,19 +285,19 @@ class XRDView(ttk.Frame):
             self.match_summary.set(T('尚未匹配'))
 
     def build_layout(self, page):
-        body = section(page, T('坐标范围'), first=True)
+        body = section(page, T('坐标范围'), first=True,
+                       tip=T('堆叠间距 ≥ 1.05。波长用于由 CIF 计算峰位和谢乐公式（默认 Cu Kα1）。'))
         form = Form(body, self.theme, label_width=12)
         pair = form.pair(T('2θ 范围 (°)'), self.var('xmin', '10'), self.var('xmax', '90'))
         self.field_widgets['xmin'], self.field_widgets['xmax'] = pair.entries
         self.field_widgets['spacing'] = form.entry(T('堆叠间距'), self.var('spacing', '1.35'))
         self.field_widgets['wavelength'] = form.entry(T('X 射线波长 (Å)'), self.var('wavelength', '1.54059'))
-        hint(body, T('堆叠间距 ≥ 1.05。波长用于由 CIF 计算峰位和谢乐公式（默认 Cu Kα1）。'))
-        body = section(page, T('图片尺寸'))
+        body = section(page, T('图片尺寸'),
+                       tip=T('高度留空 = 按图层数自动计算。预览按导出比例缩放，与窗口大小无关。'))
         form = Form(body, self.theme, label_width=12)
         self.field_widgets['width_cm'] = form.entry(T('宽度 (cm)'), self.var('width_cm', '34.29'))
         self.field_widgets['height_cm'] = form.entry(T('高度 (cm)'), self.var('height_cm', ''))
         self.field_widgets['dpi'] = form.entry(T('PNG 分辨率 (DPI)'), self.var('dpi', '400'))
-        hint(body, T('高度留空 = 按图层数自动计算。预览按导出比例缩放，与窗口大小无关。'))
         body = section(page, T('文字'))
         form = Form(body, self.theme, label_width=12)
         form.entry(T('X 轴标题'), self.var('xlabel', '2θ (°)'))
@@ -300,12 +306,13 @@ class XRDView(ttk.Frame):
 
     # ---------- page: colors & lines ----------
     def build_style(self, page):
-        body = section(page, T('默认曲线颜色'), first=True)
+        body = section(page, T('默认曲线颜色'), first=True,
+                       tip=T('未单独设色的样品图谱使用全局颜色；参考卡片固定为黑色。'))
         form = Form(body, self.theme, label_width=10)
         form.color(T('全局颜色'), self.var('color', '#0000dd'), T('全局曲线颜色'))
         ttk.Button(body, text=T('所有图谱改用全局颜色'), width=0, command=self.use_global_color).pack(fill='x', pady=(6, 0))
-        hint(body, T('未单独设色的样品图谱使用全局颜色；参考卡片固定为黑色。'))
-        body = section(page, T('自定义调色板'))
+        body = section(page, T('自定义调色板'),
+                       tip=T('单击色块选中，双击修改。颜色按图层顺序循环分配给样品图谱。'))
         self.palette_canvas = tk.Canvas(body, height=self.theme.px(34), highlightthickness=0, cursor='hand2')
         self.palette_canvas.pack(fill='x', pady=(0, 6))
         self.palette_canvas.bind('<Configure>', lambda e: self.draw_palette())
@@ -313,26 +320,26 @@ class XRDView(ttk.Frame):
         self.palette_canvas.bind('<Double-1>', lambda e: self.palette_edit())
         button_row(body, [(T('添加'), self.palette_add), (T('修改'), self.palette_edit), (T('删除'), self.palette_remove),
                           ('◀', lambda: self.palette_move(-1)), ('▶', lambda: self.palette_move(1))])
-        ttk.Button(body, text=T('按顺序应用到所有样品图谱'), width=0, style='Accent.TButton', command=self.apply_palette).pack(fill='x', pady=(4, 0))
-        hint(body, T('单击色块选中，双击修改。颜色按图层顺序循环分配给样品图谱。'))
-        body = section(page, T('线宽 (pt)'))
+        ttk.Button(body, text=T('按顺序应用到所有样品图谱'), width=0, style='SoftAccent.TButton',
+                   command=self.apply_palette).pack(fill='x', pady=(4, 0))
+        body = section(page, T('线宽 (pt)'),
+                       tip=T('0 表示隐藏对应线条。对预览和所有导出都生效。'))
         form = Form(body, self.theme, label_width=12)
         for key, caption, default in (('pattern_linewidth', T('样品曲线'), '0.85'), ('card_linewidth', T('卡片峰线 / 曲线'), '0.85'),
                                       ('reference_baseline_linewidth', T('卡片基线'), '0.45'), ('frame_linewidth', T('坐标框'), '1.0')):
             self.field_widgets[key] = form.spin(caption, self.var(key, default), 0, 10, 0.05)
-        hint(body, T('0 表示隐藏对应线条。对预览和所有导出都生效。'))
 
     # ---------- page: startup data ----------
     def build_startup(self, page):
-        body = section(page, T('启动时自动加载'), first=True)
+        body = section(page, T('启动时自动加载'), first=True,
+                       tip=T('patterns 子文件夹放样品 CSV，references 子文件夹放 PDF / CIF / XY / CSV 卡片；'
+                             '直接放在文件夹根目录也可以。首次打开 XRD 工具时自动加载。'))
         self.folder_text = tk.StringVar(self, value=str(self.startup_folder))
-        label = ttk.Label(body, textvariable=self.folder_text, style='Muted.TLabel', wraplength=300, justify='left')
+        label = ttk.Label(body, textvariable=self.folder_text, style='MonoSmall.TLabel', wraplength=300, justify='left')
         label.pack(fill='x')
         label.bind('<Configure>', lambda e: label.configure(wraplength=max(120, e.width - 4)))
         button_row(body, [(T('打开文件夹'), self.open_folder), (T('更换文件夹…'), self.choose_folder)], pady=(10, 0))
         ttk.Button(body, text=T('重新加载此文件夹'), width=0, command=self.reload_defaults).pack(fill='x', pady=(6, 0))
-        hint(body, T('patterns 子文件夹放样品 CSV，references 子文件夹放 PDF / CIF / XY / CSV 卡片；'
-                   '直接放在文件夹根目录也可以。首次打开 XRD 工具时自动加载。'))
         body = section(page, T('示例'))
         ttk.Button(body, text=T('加载示例数据（合成数据）'), width=0, command=self.load_demo).pack(fill='x')
 
@@ -341,21 +348,23 @@ class XRDView(ttk.Frame):
         top = ttk.Frame(parent, style='Preview.TFrame', padding=self.theme.pad(16, 10, 16, 0))
         top.pack(fill='x')
         self.info = tk.StringVar(self, value='')
-        ttk.Label(top, textvariable=self.info, style='Preview.TLabel').pack(side='left')
+        info = ttk.Label(top, textvariable=self.info, style='Preview.TLabel', wraplength=400, justify='left')
+        info.pack(side='left', fill='x', expand=True)
+        info.bind('<Configure>', lambda e: info.configure(wraplength=max(200, e.width - 4)))
         self.toolbar_holder = ttk.Frame(parent, style='Preview.TFrame')
         self.stage = ttk.Frame(parent, style='Preview.TFrame')
         self.stage.pack(fill='both', expand=True, padx=self.theme.px(16), pady=self.theme.px(12))
         self.figure = Figure(figsize=(8, 4.5), dpi=100, facecolor='white')
         self.canvas = figure_canvas(self.figure, self.stage)
-        self.toolbar = PlotToolbar(self.toolbar_holder, self.theme, self.canvas)
+        self.toolbar = PlotToolbar(self.toolbar_holder, self.theme, self.canvas, on_copy=self.copy_image)
         self.toolbar.pack(fill='x')
         self._fit_job = None
         self.stage.bind('<Configure>', lambda e: self.schedule_fit())
         self.empty = EmptyState(
             self.stage, self.theme, T('添加样品图谱或标准卡片后在此预览'),
-            actions=[(T('添加样品图谱…'), lambda: self.add('sample'), True),
-                     (T('加载示例数据（合成数据）'), self.load_demo, False)],
-            icon=getattr(self.app, '_icon_sources', {}).get('xrd'))
+            actions=[(T('添加样品图谱'), lambda: self.add('sample'), True),
+                     (T('加载示例数据'), self.load_demo, False)],
+            icon='xrd')
         self.empty.place(relx=.5, rely=.5, anchor='center')
 
     def paint(self):
@@ -964,12 +973,13 @@ class XRDView(ttk.Frame):
         form.check(T('在预览中标出峰的归属（不进入导出图）'), self.mark_peaks, lambda: self.draw(quiet=True))
         actions = ttk.Frame(body)
         actions.pack(fill='x', pady=(8, 0))
-        ttk.Button(actions, text=T('匹配所有显示的卡片'), width=0, style='Accent.TButton',
+        ttk.Button(actions, text=T('匹配所有显示的卡片'), width=0, style='SoftAccent.TButton',
                    command=self.run_match).pack(side='left', fill='x', expand=True)
-        self.send_to_xrefine_button = ttk.Button(actions, text=T('送入精修'), width=0, command=self.send_to_xrefine)
-        self.send_to_xrefine_button.pack(side='right', padx=(self.theme.d(6), 0))
-        Tooltip(self.send_to_xrefine_button,
-                T('将当前样品图谱、可见 CIF 与波长送入 XRefine（Cu / Mo / Co 靶自动启用 Kα₁+Kα₂ 双线）'))
+        self.send_to_rietveld_button = ttk.Button(actions, text=T('送入精修'), width=0, command=self.send_to_rietveld)
+        self.send_to_xrefine_button = self.send_to_rietveld_button
+        self.send_to_rietveld_button.pack(side='right', padx=(self.theme.d(6), 0))
+        Tooltip(self.send_to_rietveld_button,
+                T('将当前样品图谱、可见 CIF 与波长送入 Rietveld（Cu / Mo / Co 靶自动启用 Kα₁+Kα₂ 双线）'))
         hint(body, T('用样品图谱中找到的峰，与每张显示中的卡片比对：「命中」= 卡片强峰在样品中被找到的比例（按强度加权），'
                      '「解释」= 样品峰被该卡片解释的比例（按峰高加权），匹配度为二者的几何平均。'))
         body = section(page, T('匹配结果'))
@@ -1038,7 +1048,7 @@ class XRDView(ttk.Frame):
                      *[self.phase_vars[key] for key in ('tolerance', 'prominence', 'instrument', 'k')])
         return sample, cards, tuple(self._numeric_key(var.get()) for var in variables)
 
-    def send_to_xrefine(self):
+    def send_to_rietveld(self):
         index = self.selected()
         selected = self.layers[index] if index is not None else None
         sample = (selected if selected is not None and selected['kind'] == 'sample'
@@ -1059,7 +1069,9 @@ class XRDView(ttk.Frame):
             layer['path'] for layer in self.layers if layer['kind'] == 'card' and layer['visible']
             and Path(layer['path']).suffix.lower() == '.cif'
         ))
-        self.app.send_to_xrefine(sample['path'], cards, wavelength=wavelength)
+        self.app.send_to_rietveld(sample['path'], cards, wavelength=wavelength)
+
+    send_to_xrefine = send_to_rietveld
 
     def run_match(self):
         layer = self.sample_choices().get(self.match_sample.get())
@@ -1285,9 +1297,13 @@ class XRDView(ttk.Frame):
         inches = tuple(float(v) for v in self.figure.get_size_inches())
         self.rendered = dict(samples=samples, cards=cards, settings=settings, inches=inches)
         self.toolbar.reset_history()
-        if samples or cards:
+        has_content = bool(samples or cards)
+        for btn in (getattr(self, 'export_image_btn', None), getattr(self, 'export_data_btn', None)):
+            if btn is not None and btn.winfo_exists():
+                btn.state(['!disabled'] if has_content else ['disabled'])
+        if has_content:
             if not self.toolbar_holder.winfo_ismapped():
-                self.toolbar_holder.pack(side='bottom', fill='x', padx=self.theme.px(14), pady=self.theme.pad(0, 10), before=self.stage)
+                self.toolbar_holder.pack(side='bottom', fill='x', padx=self.theme.px(14), pady=self.theme.pad(0, 6), before=self.stage)
             self.empty.place_forget()
             self.fit()
             self.info.set(T('{samples} 条图谱 · {cards} 张卡片  ·  导出尺寸 {w} × {h} cm  ·  PNG {dpi} DPI').format(

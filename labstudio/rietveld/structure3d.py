@@ -261,18 +261,23 @@ def render_crystal_pil(scene: dict, size: tuple[int, int] = (640, 520),
         endpoints = points[bonds]
         middle = endpoints.mean(axis=1)
         depths = (endpoints[:, :, 2] + middle[:, None, 2]) / 2
+        if not interactive and len(bonds):
+            near_depth = float(depths.max())
+            fade_per_depth = 0.18 / max(1e-9, near_depth - float(depths.min()))
         elements.extend((depth, 1, (atom, midpoint)) for depth, atom, midpoint in
                         zip(depths.ravel().tolist(), bonds.ravel().tolist(), np.repeat(middle[:, :2], 2, axis=0)))
     groups = scene.get('cooccupancy_groups', ())
     grouped = {member for group in groups for member in group}
     elements.extend((float(p[2]), 2, (i,)) for i, p in enumerate(points) if i not in grouped)
     elements.extend((float(points[list(group), 2].mean()), 2, group) for group in groups)
-    background, text = (np.array(ImageColor.getrgb(color)) for color in (bg_color, text_color))
+    background_rgb = ImageColor.getrgb(bg_color)
+    background, text = np.array(background_rgb), np.array(ImageColor.getrgb(text_color))
     back, front = (tuple(np.rint(background * (1 - opacity) + text * opacity).astype(int)) for opacity in (0.26, 0.53))
     colors, occupancies, labels = scene['colors'], scene['occupancies'], scene['labels']
     bond_colors = {color: tuple(int(0.64 * value) for value in ImageColor.getrgb(color)) for color in set(colors)}
     bond_width = max(1, round(max(2 * pixels, 0.16 * scale)))
     font = _font(max(6, round(22 * pixels)))
+    label_stroke = dict(stroke_width=max(1, round(1.8 * pixels)), stroke_fill=bg_color) if show_labels else {}
     edge_width = max(1, round(2 * pixels))
     for depth, kind, item in sorted(elements, key=lambda element: element[:2]):
         if kind == 0:
@@ -281,10 +286,15 @@ def render_crystal_pil(scene: dict, size: tuple[int, int] = (640, 520),
         elif kind == 1:
             i, end = item
             start, color = points[i, :2], colors[i]
-            _line(draw, start, end, bond_colors[color], bond_width)
-            if not interactive:
+            if interactive:
+                _line(draw, start, end, bond_colors[color], bond_width)
+            else:
+                fade = (near_depth - depth) * fade_per_depth
+                base, highlight = (tuple(round(fg + fade * (bg - fg)) for fg, bg in zip(rgb, background_rgb))
+                                   for rgb in (bond_colors[color], ImageColor.getrgb(color)))
+                _line(draw, start, end, base, bond_width)
                 offset = (0.0, -0.19 * bond_width)
-                _line(draw, start + offset, end + offset, color, max(1, bond_width // 3))
+                _line(draw, start + offset, end + offset, highlight, max(1, bond_width // 3))
         else:
             i = item[0]
             if len(item) == 1:
@@ -307,7 +317,7 @@ def render_crystal_pil(scene: dict, size: tuple[int, int] = (640, 520),
                          width=edge_width)
             if show_labels:
                 draw.text((px + r + 3 * pixels, py), '/'.join(labels[j] for j in item), font=font, fill=text_color,
-                          anchor='lm')
+                          anchor='lm', **label_stroke)
 
     origin = np.array([max(24, min(w, 83)) * pixels, ch - max(22, min(h, 80)) * pixels])
     axes = np.asarray(scene['axis_vectors'])
@@ -321,5 +331,7 @@ def render_crystal_pil(scene: dict, size: tuple[int, int] = (640, 520),
         dot = 2.5 * pixels
         draw.ellipse((end[0] - dot, end[1] - dot, end[0] + dot, end[1] + dot), fill=color)
         offset = 12 * direction if np.linalg.norm(direction) > 0.1 else np.array([8, 12])
-        draw.text(tuple(end + offset * pixels), label, font=font, fill=color, anchor='mm')
-    return image.resize((w, h), Image.Resampling.BILINEAR if interactive else Image.Resampling.LANCZOS)
+        draw.text(tuple(end + offset * pixels), label, font=font, fill=color, anchor='mm', **label_stroke)
+    frame = image.resize((w, h), Image.Resampling.BILINEAR if interactive else Image.Resampling.LANCZOS)
+    frame.putpixel((0, 0), background_rgb)
+    return frame

@@ -1,7 +1,8 @@
-"""Native XRefine regressions for measured and synthetic powder patterns."""
+"""Native Rietveld regressions for measured and synthetic powder patterns."""
 import csv
 import json
 import math
+import os
 import sys
 import tempfile
 import unittest
@@ -13,20 +14,21 @@ from unittest.mock import patch
 
 import gemmi
 import numpy as np
-from PIL import ImageDraw
+from PIL import ImageColor, ImageDraw
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from labstudio.paths import DEMO_DATA
-from labstudio.xrefine import core, structure3d
+from labstudio import rietveld
+from labstudio.paths import DEMO_DATA, Preferences, canonical_tool
+from labstudio.rietveld import core, structure3d
 
 
-_DEMO = DEMO_DATA / 'xrefine'
+_DEMO = DEMO_DATA / 'rietveld'
 
 
-class XRefineTest(unittest.TestCase):
+class RietveldTest(unittest.TestCase):
     def setUp(self):
-        work = tempfile.TemporaryDirectory(prefix='xrefine-test-')
+        work = tempfile.TemporaryDirectory(prefix='rietveld-test-')
         self.addCleanup(work.cleanup)
         self.work = Path(work.name).resolve()
 
@@ -71,6 +73,109 @@ Se1 Se2- 0.385 0.385 0.385 1 0.01 .'''))
     @staticmethod
     def pattern(x, y):
         return dict(x=x, y=y, sigma=np.sqrt(np.maximum(y, 1)))
+
+    def test_legacy_tool_preference_is_migrated_in_memory(self):
+        self.assertEqual(canonical_tool('xrefine'), 'rietveld')
+        self.assertEqual(canonical_tool(' XrEfInE '), 'rietveld')
+        self.assertEqual(canonical_tool(' NMR '), 'nmr')
+        self.assertIsNone(canonical_tool(None))
+        saved = dict(tool='xReFiNe', language='zh')
+        path = self.write('preferences.json', json.dumps(saved))
+        with patch.dict(os.environ, LABSTUDIO_DATA_DIR=str(self.work)):
+            prefs = Preferences()
+            self.assertEqual(prefs.values, dict(saved, tool='rietveld'))
+            self.assertEqual(json.loads(path.read_text(encoding='utf-8')), saved)
+            prefs.set('scale', '125%')
+        self.assertEqual(json.loads(path.read_text(encoding='utf-8')), dict(saved, tool='rietveld', scale='125%'))
+
+    def test_recent_preferences_filter_promote_deduplicate_and_clear(self):
+        first = self.write('first.rietveld.json', '{}')
+        second = self.write('second.rietveld.json', '{}')
+        missing = self.work / 'missing.rietveld.json'
+        saved = {'recent': {'rietveld': [str(missing), ' ', None, str(first)], 'nmr': [str(second)]}}
+        path = self.write('preferences.json', json.dumps(saved))
+        with patch.dict(os.environ, LABSTUDIO_DATA_DIR=str(self.work)):
+            prefs = Preferences()
+            self.assertEqual(prefs.recent('rietveld', limit=1), [str(first)])
+            self.assertEqual(prefs.recent('rietveld', existing_only=False), [str(missing), str(first)])
+            self.assertEqual(json.loads(path.read_text(encoding='utf-8')), saved)
+            self.assertEqual(prefs.remember_recent('rietveld', second, limit=2), [str(second), str(missing)])
+            duplicate = missing.with_name(missing.name.upper()) if os.name == 'nt' else missing
+            self.assertEqual(prefs.remember_recent('rietveld', duplicate, limit=2),
+                             [str(duplicate.resolve()), str(second)])
+            self.assertEqual(Preferences().recent('rietveld'), [str(second)])
+            before = path.read_bytes()
+            with patch('labstudio.paths.os.replace', side_effect=PermissionError('locked preferences')):
+                self.assertEqual(prefs.remember_recent('rietveld', first, limit=1), [str(first)])
+            self.assertEqual(path.read_bytes(), before)
+            self.assertFalse(list(self.work.glob('.labstudio-write-*')))
+            prefs.clear_recent('rietveld')
+            self.assertEqual(Preferences().recent('rietveld', existing_only=False), [])
+            self.assertEqual(Preferences().recent('nmr'), [str(second)])
+
+    def test_legacy_project_suffix_and_demo_paths(self):
+        self.assertEqual(core.PROJECT_SUFFIX, '.rietveld.json')
+        self.assertEqual(core.LEGACY_PROJECT_SUFFIXES, ('.xrefine.json',))
+        self.assertEqual(core.PROJECT_SUFFIXES, ('.rietveld.json', '.xrefine.json'))
+        self.assertIs(rietveld.is_project_file, core.is_project_file)
+        self.assertTrue(core.is_project_file('Project.RIETVELD.JSON'))
+        self.assertTrue(core.is_project_file(Path('Project.XREFINE.JSON')))
+        self.assertFalse(core.is_project_file('Project.rietveld.json.bak'))
+        self.assertFalse(core.is_project_file('Project.json'))
+
+        old_demo = self.work / 'demo-data' / 'xrefine'
+        old_file = self.write('sample.XRefine.JSON', json.dumps(dict(
+            version=1, pattern_path='demo-data/xrefine/PbSO4.csv', phases=[
+                {'path': str(old_demo / 'PbSO4-Wyckoff.cif')},
+                {'path': r'demo-data\xrefine\PbSO4-Wyckoff.cif'},
+                {'path': 'demo-data/xrefine/other.cif'},
+                {'path': 'unrelated/PbSO4-Wyckoff.cif'},
+            ])))
+        migrated = core.load_project_file(old_file)
+        self.assertEqual(migrated['pattern_path'], str((_DEMO / 'PbSO4.csv').resolve()))
+        new_cif = str((_DEMO / 'PbSO4-Wyckoff.cif').resolve())
+        self.assertEqual([phase['path'] for phase in migrated['phases']],
+                         [new_cif, new_cif, str(old_demo / 'other.cif'), str(self.work / 'unrelated/PbSO4-Wyckoff.cif')])
+        self.assertEqual(core.load_project_file(core.save_project_file(migrated, self.work / 'sample.rietveld.json')),
+                         migrated)
+        old_demo.mkdir(parents=True)
+        old_pattern = old_demo / 'PbSO4.csv'
+        old_pattern.touch()
+        self.assertEqual(core.load_project_file(old_file)['pattern_path'], str(old_pattern))
+        with self.assertRaisesRegex(ValueError, 'broken.rietveld.json: unsupported Rietveld project format'):
+            core.load_project_file(self.write('broken.rietveld.json', '{"version": 99}'))
+
+    def test_fit_quality_levels_at_rwp_thresholds(self):
+        self.assertEqual(core.summarize_fit_quality({}, None),
+                         dict(level='idle', summary_key='等待导入数据', advice_key='', hit_limit_stages=[],
+                              zero_shift_large=False))
+        for rwp, level, summary in ((5.99, 'excellent', '拟合优秀'), (6.0, 'good', '拟合良好'),
+                                    (10.0, 'fair', '拟合一般'), (18.0, 'poor', '偏差较大')):
+            with self.subTest(rwp=rwp):
+                quality = core.summarize_fit_quality({}, {'metrics': {'rwp': rwp}})
+                self.assertEqual((quality['level'], quality['summary_key']), (level, summary))
+
+    def test_fit_quality_advice_priority(self):
+        completed = [{'stage': 'S0'}]
+        limited = [*completed, {'stage': 'S2', 'hit_limit': True}, {'stage': 'Joint', 'hit_limit': True}]
+        offset_advice = '零点偏移偏大，请核对仪器波长或样品高度位移。'
+        for history, instrument, rwp, advice, stages, large in (
+                ([], {'zero_shift': -0.25}, 18, '点击「开始精修」执行分阶段自动拟合。', [], True),
+                (limited, {'zero_shift': -0.25}, 18, '部分阶段达到最大迭代步数，可点击「单步阶段」继续收敛。',
+                 ['S2', 'Joint'], True),
+                (completed, {'zero_shift': -0.25}, 18, offset_advice, [], True),
+                (completed, {'zero': 0.25}, 18, offset_advice, [], True),
+                (completed, {'zero': 0.3, 'zero_shift': 0.1}, 10,
+                 '当前未加载 .instprm 仪器参数，导入标定文件可改善峰形。', [], False),
+                (completed, {'calibrated': True}, 18, '建议检查物相 CIF 是否缺失杂质相、或调整背景阶数与排除区间。',
+                 [], False),
+                (completed, {}, 9.99, '收敛稳定，可导出精修图、CIF 与定量结果表。', [], False)):
+            with self.subTest(instrument=instrument, rwp=rwp, history=history):
+                quality = core.summarize_fit_quality(dict(history=history, instrument=instrument),
+                                                     {'metrics': {'rwp': rwp}})
+                self.assertEqual(quality['advice_key'], advice)
+                self.assertEqual(quality['hit_limit_stages'], stages)
+                self.assertIs(quality['zero_shift_large'], large)
 
     def test_gsas_instruments_and_centidegree_conversion(self):
         classic = core.read_instrument(_DEMO / 'INST_XRY.PRM')
@@ -298,6 +403,9 @@ Se1 Se2- 0.13 0.28 0.37 0.2 0.011 .''')
         files = [Path(file) for file in core.export_results_bundle(fitted, result, self.work)]
         self.assertEqual(len(files), 5)
         self.assertTrue(all(p.is_file() for p in files))
+        self.assertEqual([path.name for path in files[:-1]], ['rietveld_summary_phases.csv', 'rietveld_cells_atoms.csv',
+                         'rietveld_pattern_residuals.csv', 'rietveld_bragg_reflections.csv'])
+        self.assertTrue(files[-1].name.startswith('rietveld_01_'))
         with files[2].open(encoding='utf-8-sig', newline='') as stream:
             rows = csv.DictReader(stream)
             self.assertEqual(rows.fieldnames, ['2theta', 'y_obs', 'y_calc', 'y_bkg', 'y_diff', 'sigma', 'weight', 'active'])
@@ -306,7 +414,7 @@ Se1 Se2- 0.13 0.28 0.37 0.2 0.011 .''')
             obs, diff, weight, active = np.asarray(data).T
             from_csv = 100 * np.sqrt((diff**2 @ (weight * active)) / (obs**2 @ (weight * active)))
             self.assertAlmostEqual(from_csv, result['metrics']['rwp'], places=12)
-        manifest = json.loads((self.work / 'xrefine_manifest.json').read_text(encoding='utf-8'))
+        manifest = json.loads((self.work / 'rietveld_manifest.json').read_text(encoding='utf-8'))
         self.assertEqual(manifest['files'], [dict(name=path.name, sha256=sha256(path.read_bytes()).hexdigest())
                                              for path in files])
         exported = gemmi.make_small_structure_from_block(gemmi.cif.read(str(files[-1]))[0])
@@ -319,6 +427,7 @@ Se1 Se2- 0.13 0.28 0.37 0.2 0.011 .''')
         figure = core.make_rietveld_figure(fitted, result, show_phase_curves=True, subtract_bkg=True,
                                            zoom_range=(18, 35), title='PbSO4')
         self.assertEqual(len(figure.axes), 3)
+        np.testing.assert_array_equal(figure.axes[0].lines[0].get_xdata(), result['x'])
         self.assertEqual(figure.axes[-1].get_xlim(), (18, 35))
         figure.savefig(self.work / 'pattern.svg')
         self.assertGreater((self.work / 'pattern.svg').stat().st_size, 1000)
@@ -332,29 +441,29 @@ Se1 Se2- 0.13 0.28 0.37 0.2 0.011 .''')
         y = 80 + 0.02 * model.models[0].profile(phase, project['instrument'])
         first = core.evaluate_model(project, self.pattern(x, y))
         second = core.evaluate_model(project, self.pattern(x, 2 * y))
-        files = core.export_results_bundle(project, first, self.work)
+        files = core.export_results_bundle(project, first, self.work, prefix='...')
         with Path(files[2]).open(encoding='utf-8-sig', newline='') as stream:
             excluded, = (row for row in csv.DictReader(stream) if row['active'] == '0')
             self.assertEqual((float(excluded['2theta']), float(excluded['sigma']), float(excluded['weight'])),
                              (50, 1, 0))
-        baseline = {p.name: p.read_bytes() for p in self.work.glob('xrefine_*')}
+        baseline = {p.name: p.read_bytes() for p in self.work.glob('rietveld_*')}
         replace = core.os.replace
 
         def fail_install(source, target):
             target = Path(target)
-            if target == self.work / 'xrefine_pattern_residuals.csv':
+            if target == self.work / 'rietveld_pattern_residuals.csv':
                 raise PermissionError('simulated destination lock')
             return replace(source, target)
 
         with patch.object(core, 'export_refined_cif', side_effect=OSError('simulated CIF failure')):
             with self.assertRaisesRegex(OSError, 'CIF failure'):
                 core.export_results_bundle(project, second, self.work)
-        self.assertEqual({p.name: p.read_bytes() for p in self.work.glob('xrefine_*')}, baseline)
+        self.assertEqual({p.name: p.read_bytes() for p in self.work.glob('rietveld_*')}, baseline)
         with patch.object(core.os, 'replace', side_effect=fail_install):
             with self.assertRaisesRegex(PermissionError, 'destination lock'):
                 core.export_results_bundle(project, second, self.work)
-        self.assertEqual({p.name: p.read_bytes() for p in self.work.glob('xrefine_*')}, baseline)
-        self.assertFalse(list(self.work.glob('.xrefine-*')))
+        self.assertEqual({p.name: p.read_bytes() for p in self.work.glob('rietveld_*')}, baseline)
+        self.assertFalse(list(self.work.glob('.rietveld-*')))
 
     def test_qpa_recovers_two_and_three_phase_truth_and_exclusions(self):
         phases = [self.silicon(), core.load_cif_phase(_DEMO / 'PbSO4-Wyckoff.cif'), self.pyrite()]
@@ -606,6 +715,21 @@ Se1 Se2- 0.13 0.28 0.37 0.2 0.011 .''')
         self.assertEqual((base.size, base.mode), ((640, 520), 'RGB'))
         self.assertNotEqual(base.tobytes(), rotated.tobytes())
         self.assertGreater(np.std(np.asarray(base, dtype=float)), 4)
+
+    def test_crystal_label_strokes_and_exact_background_in_both_modes(self):
+        scene = structure3d.build_crystal_scene(self.pyrite())
+        bg_color = '#17202a'
+        for interactive, stroke_width in ((False, 2), (True, 1)):
+            with self.subTest(interactive=interactive):
+                with patch.object(ImageDraw.ImageDraw, 'text', autospec=True,
+                                  side_effect=ImageDraw.ImageDraw.text) as draw:
+                    frame = structure3d.render_crystal_pil(scene, (320, 240), show_labels=True,
+                                                           bg_color=bg_color, interactive=interactive)
+                self.assertEqual((frame.size, frame.mode), ((320, 240), 'RGB'))
+                self.assertEqual(frame.getpixel((0, 0)), ImageColor.getrgb(bg_color))
+                self.assertTrue({'Ni1', 'Se1', 'a', 'b', 'c'}.issubset(call.args[2] for call in draw.call_args_list))
+                for call in draw.call_args_list:
+                    self.assertEqual((call.kwargs['stroke_width'], call.kwargs['stroke_fill']), (stroke_width, bg_color))
 
     def test_nonorthogonal_view_directions_align_with_projection(self):
         phase = self.silicon()

@@ -209,11 +209,18 @@ class TEMView(ttk.Frame):
         self._cancel_batch_action = None
         self._progress_hide_job = None
         self.vars['match_original'] = tk.StringVar(self, value='true')
-        layout = ToolLayout(self, self.theme, T('TEM 标尺与粒径分布'), T('重新校准并绘制清晰标尺，添加局部放大图，绘制粒径直方图与高斯拟合'))
-        self.batch_export_btn = layout.action(T('批量导出…'), self.export_all)
-        layout.action(T('导出粒径分布…'), self.export_distribution)
-        layout.action(T('导出 TEM 图…'), self.export_tem, accent=True)
-        layout.action(T('复制图片'), self.copy_image)
+        layout = ToolLayout(self, self.theme, T('TEM 标尺与粒径分布'), T('标尺重绘、局部放大与粒径高斯拟合'))
+        self.export_tem_btn = layout.action(T('导出 TEM 图'), self.export_tem, accent=True)
+        self.batch_export_btn = layout.menu_action(T('更多 ▾'), lambda: [
+            (T('导出粒径分布…'), self.export_distribution, self.csv_path is not None),
+            (T('批量导出…'), self.export_all, bool(self.files) and not self._batch_active),
+            None,
+            (T('复制图片'), self.copy_image, self.preview_image is not None),
+            None,
+            (T('打开项目…'), self.open_project),
+            (T('保存项目…'), self.save_project, bool(self.files) or self.csv_path is not None),
+        ])
+        self.export_tem_btn.state(['disabled'])
         self.pages = Segmented(layout.controls, self.theme)
         self.pages.pack(fill='both', expand=True)
         self.build_data(self.pages.add(T('数据校准')))
@@ -254,8 +261,10 @@ class TEMView(ttk.Frame):
                 self.file_tree.item(iid, values=(path.name, self._status_for_path(path)))
 
     def build_data(self, page):
-        body = section(page, T('图片'), first=True)
-        button_row(body, [(T('添加 TIFF…'), self.add_files), (T('移除'), self.remove_file), (T('示例'), self.sample)])
+        body = section(page, T('图片'), first=True,
+                       tip=T('每张图片单独保存校准与标尺设置；原始文件不会被修改。'))
+        row = button_row(body, [(T('添加 TIFF'), self.add_files), (T('移除'), self.remove_file), (T('示例'), self.sample)])
+        row.winfo_children()[0].configure(style='SoftAccent.TButton')
         frame = ttk.Frame(body)
         frame.pack(fill='x', pady=(self.theme.d(2), 0))
         px = self.theme.px
@@ -273,8 +282,8 @@ class TEMView(ttk.Frame):
         self.file_tree.bind('<KeyRelease-Down>', self.select_file)
         enable_tree_reorder(self.file_tree, self._on_files_reordered, skip_columns=(), on_delete=self.remove_file)
         self.listbox = _TreeListboxAdapter(self)
-        hint(body, T('每张图片单独保存校准与标尺设置；原始文件不会被修改。'))
-        body = section(page, T('原标尺校准'))
+        body = section(page, T('原标尺校准'),
+                       tip=T('自动模式读取原图中的 nm/µm 文字并测量标尺长度；TIFF 内的物理元数据优先。请核对识别出的数值。'))
         form = Form(body, self.theme)
         form.choice(T('校准方式'), self.v('cal_mode', 'Auto measure bar'),
                     [('Auto measure bar', T('自动识别原标尺')), ('Manual bar width', T('手动输入标尺像素')), ('nm per pixel', T('直接输入 nm/像素'))])
@@ -283,21 +292,21 @@ class TEMView(ttk.Frame):
         self.field_widgets['original_bar_px'] = form.entry(T('原标尺宽度 (px)'), self.v('original_bar_px'))
         self.field_widgets['nm_per_pixel'] = form.entry(T('nm / 像素'), self.v('nm_per_pixel'))
         button_row(body, [(T('重新识别原标尺'), self.redetect_scale), (T('两点测量原标尺'), lambda: self.tool('measure'))], pady=(8, 0))
-        hint(body, T('自动模式读取原图中的 nm/µm 文字并测量标尺长度；TIFF 内的物理元数据优先。请核对识别出的数值。'))
-        body = section(page, T('擦除原标注'))
+        body = section(page, T('擦除原标注'),
+                       tip=T('擦除框格式 x0,y0,x1,y1（原图像素）。留空时：先尝试识别独立的底部信息栏，否则擦除角落 420 × 130 px 区域。其他排版请手动框选。'))
         form = Form(body, self.theme)
         self.field_widgets['erase_box'] = form.entry(T('擦除框'), self.v('erase_box'))
         form.choice(T('填充背景'), self.v('background', 'Auto'), [('Auto', T('自动')), ('Black', T('黑色')), ('White', T('白色'))])
-        form.choice(T('去除底部黑条'), self.v('remove_footer', 'Yes'), YES_NO)
+        form.switch(T('去除底部黑条'), self.v('remove_footer', 'Yes'))
         form.choice(T('原标注位置'), self.v('original_corner', 'bottom-right'), CORNERS)
         ttk.Button(body, text=T('在图上框选擦除区域'), width=0, command=lambda: self.tool('erase')).pack(fill='x', pady=(8, 0))
-        hint(body, T('擦除框格式 x0,y0,x1,y1（原图像素）。留空时：先尝试识别独立的底部信息栏，否则擦除角落 420 × 130 px 区域。其他排版请手动框选。'))
-        body = section(page, T('项目'))
+        body = section(page, T('项目'),
+                       tip=T('项目文件 (.json) 记录所有图片路径与设置，兼容原 TEM Graph tool 的项目文件。'))
         button_row(body, [(T('保存项目…'), self.save_project), (T('打开项目…'), self.open_project)])
-        hint(body, T('项目文件 (.json) 记录所有图片路径与设置，兼容原 TEM Graph tool 的项目文件。'))
 
     def build_bar(self, page):
-        body = section(page, T('新标尺'), first=True)
+        body = section(page, T('新标尺'), first=True,
+                       tip=T('长度留空 = 与原标尺相同。修改长度时文字会同步更新，保证标定正确。尺寸均以原图像素为单位。'))
         form = Form(body, self.theme)
         self.field_widgets['bar_nm'] = form.entry(T('长度 (nm)'), self.v('bar_nm', ''))
         self.field_widgets['target_width'] = form.entry(T('自动目标宽度 (px)'), self.v('target_width', '500'))
@@ -306,20 +315,19 @@ class TEMView(ttk.Frame):
         self.field_widgets['font_size'] = form.entry(T('字号 (px)'), self.v('font_size', '128'))
         form.choice(T('文字位置'), self.v('label_position', 'above'), [('above', T('线上方')), ('below', T('线下方'))])
         self.field_widgets['gap'] = form.entry(T('文字与线间距 (px)'), self.v('gap', '12'))
-        hint(body, T('长度留空 = 与原标尺相同。修改长度时文字会同步更新，保证标定正确。尺寸均以原图像素为单位。'))
-        body = section(page, T('位置'))
+        body = section(page, T('位置'), tip=T('也可以直接在右侧预览中拖动标尺。'))
         form = Form(body, self.theme)
         form.choice(T('角落预设'), self.v('corner', 'bottom-right'), CORNERS)
         self.field_widgets['margin'] = form.entry(T('边距 (px)'), self.v('margin', '110'))
         self.field_widgets['bar_x'] = form.entry(T('自定义 X (px)'), self.v('bar_x'))
         self.field_widgets['bar_y'] = form.entry(T('自定义 Y (px)'), self.v('bar_y'))
         ttk.Button(body, text=T('恢复角落预设位置'), width=0, command=self.reset_position).pack(fill='x', pady=(8, 0))
-        hint(body, T('也可以直接在右侧预览中拖动标尺。'))
-        ttk.Button(body, text=T('应用样式到全部'), width=0, command=self.apply_style_to_all).pack(fill='x', pady=(8, 0))
+        ttk.Button(body, text=T('应用样式到全部'), width=0, command=self.apply_style_to_all).pack(fill='x', pady=(6, 0))
 
     def build_size(self, page):
-        body = section(page, T('直径数据'), first=True)
-        ttk.Button(body, text=T('打开直径 CSV…'), width=0, command=self.open_csv).pack(fill='x')
+        body = section(page, T('直径数据'), first=True,
+                       tip=T('高斯最大似然拟合；标准差 ddof=0。本工具不做颗粒分割，需要提供已测量的直径数据。'))
+        ttk.Button(body, text=T('打开直径 CSV…'), width=0, style='SoftAccent.TButton', command=self.open_csv).pack(fill='x')
         self.csv_label = ttk.Label(body, text=T('尚未选择 CSV'), style='Muted.TLabel')
         self.csv_label.pack(anchor='w', pady=(6, 4))
         form = Form(body, self.theme)
@@ -329,12 +337,13 @@ class TEMView(ttk.Frame):
         form.choice(T('Y 轴'), self.v('y_mode', 'count'), [('count', T('计数')), ('frequency', T('频率')), ('density', T('概率密度'))])
         self.field_widgets['dpi'] = form.entry(T('导出 DPI (≥300)'), self.v('dpi', '300'))
         self.pdf = tk.BooleanVar(self, value=True)
-        form.check(T('导出时同时生成 PDF'), self.pdf)
+        form.switch(T('导出时同时生成 PDF'), self.pdf)
         ttk.Button(body, text=T('预览粒径分布'), width=0, command=self.refresh_distribution).pack(fill='x', pady=(8, 0))
-        hint(body, T('高斯最大似然拟合；标准差 ddof=0。本工具不做颗粒分割，需要提供已测量的直径数据。'))
-        body = section(page, T('叠加到 TEM 图上'))
+        body = section(page, T('叠加到 TEM 图上'),
+                       tip=T('使用上方选择的 CSV。在预览中拖动图表移动、拖动右下角蓝色手柄缩放。'
+                             '导出 SVG / PDF 时图表保持矢量，TEM 图像仍为位图。位置留空 = 自动。'))
         form = Form(body, self.theme)
-        form.choice(T('叠加直方图'), self.v('overlay_enabled', 'No'), YES_NO)
+        form.switch(T('叠加直方图'), self.v('overlay_enabled', 'No'))
         self.overlay_collapsed_hint = hint(body, T('开启后展开详细样式与位置设置。'))
         self.overlay_details = ttk.Frame(body)
         dform = Form(self.overlay_details, self.theme)
@@ -351,8 +360,6 @@ class TEMView(ttk.Frame):
         self.field_widgets['overlay_label_size'] = dform.entry(T('轴标题字号 (pt)'), self.v('overlay_label_size', '10'))
         self.field_widgets['overlay_tick_size'] = dform.entry(T('刻度字号 (pt)'), self.v('overlay_tick_size', '10'))
         self.field_widgets['overlay_stats_size'] = dform.entry(T('统计文字字号 (pt)'), self.v('overlay_stats_size', '10'))
-        hint(self.overlay_details, T('使用上方选择的 CSV。在预览中拖动图表移动、拖动右下角蓝色手柄缩放。'
-                                     '导出 SVG / PDF 时图表保持矢量，TEM 图像仍为位图。位置留空 = 自动。'))
         self.vars['overlay_enabled'].trace_add('write', lambda *_: self._sync_overlay_section())
         self._sync_overlay_section()
 
@@ -367,10 +374,12 @@ class TEMView(ttk.Frame):
                 self.overlay_collapsed_hint.pack(fill='x', pady=(self.theme.d(8), 0))
 
     def build_inset(self, page):
-        body = section(page, T('局部放大图'), first=True)
-        ttk.Button(body, text=T('在图上框选放大区域'), width=0, style='Accent.TButton', command=lambda: self.tool('inset')).pack(fill='x', pady=(0, 8))
+        body = section(page, T('局部放大图'), first=True,
+                       tip=T('源区域格式 x0,y0,x1,y1。框选区域后，在预览中拖动放大图移动，拖动右下角黄色手柄缩放（保持比例）。尺寸均为原图像素。'))
+        ttk.Button(body, text=T('在图上框选放大区域'), width=0, style='SoftAccent.TButton',
+                   command=lambda: self.tool('inset')).pack(fill='x', pady=(0, 8))
         form = Form(body, self.theme)
-        form.choice(T('显示放大图'), self.v('inset_enabled', 'No'), YES_NO)
+        form.switch(T('显示放大图'), self.v('inset_enabled', 'No'))
         self.inset_collapsed_hint = hint(body, T('开启后展开源区域、边框、连接线与标尺设置。'))
         self.inset_primary_details = ttk.Frame(body)
         dform = Form(self.inset_primary_details, self.theme)
@@ -378,20 +387,19 @@ class TEMView(ttk.Frame):
         self.field_widgets['inset_width'] = dform.entry(T('放大图宽度 (px)'), self.v('inset_width', '500'))
         ip = dform.pair(T('位置 X, Y'), self.v('inset_x'), self.v('inset_y'), ',')
         self.field_widgets['inset_x'], self.field_widgets['inset_y'] = ip.entries
-        hint(self.inset_primary_details, T('源区域格式 x0,y0,x1,y1。框选区域后，在预览中拖动放大图移动，拖动右下角黄色手柄缩放（保持比例）。尺寸均为原图像素。'))
         self.inset_extra_cards = ttk.Frame(page, style='Canvas.TFrame')
         body_border = section(self.inset_extra_cards, T('边框与连接线'))
         form = Form(body_border, self.theme)
         form.choice(T('边框 / 标尺颜色'), self.v('inset_color', 'white'), WHITE_BLACK)
         self.field_widgets['inset_border'] = form.entry(T('边框粗细 (px)'), self.v('inset_border', '4'))
-        form.choice(T('连接线'), self.v('inset_connector', 'Yes'), YES_NO)
+        form.switch(T('连接线'), self.v('inset_connector', 'Yes'))
         self.field_widgets['inset_connector_width'] = form.entry(T('连接线粗细 (px)'), self.v('inset_connector_width', '4'))
         form.choice(T('连接线颜色'), self.v('inset_connector_color', 'white'), WHITE_BLACK)
-        body_bar = section(self.inset_extra_cards, T('放大图标尺'))
+        body_bar = section(self.inset_extra_cards, T('放大图标尺'),
+                           tip=T('长度留空 = 自动选择；放大倍数变化时标尺会自动换算。'))
         form = Form(body_bar, self.theme)
-        form.choice(T('显示标尺'), self.v('inset_show_scalebar', 'Yes'), YES_NO)
+        form.switch(T('显示标尺'), self.v('inset_show_scalebar', 'Yes'))
         self.field_widgets['inset_bar_nm'] = form.entry(T('标尺长度 (nm)'), self.v('inset_bar_nm'))
-        hint(body_bar, T('长度留空 = 自动选择；放大倍数变化时标尺会自动换算。'))
         self.vars['inset_enabled'].trace_add('write', lambda *_: self._sync_inset_section())
         self._sync_inset_section()
 
@@ -456,8 +464,8 @@ class TEMView(ttk.Frame):
         self.canvas.bind('<Leave>', lambda e: self.canvas.delete('hover_guide'))
         self.empty = EmptyState(
             self.canvas, self.theme, T('添加 TIFF 图片开始\n或点击「示例」体验全部功能'),
-            actions=[(T('添加 TIFF…'), self.add_files, True), (T('示例'), self.sample, False)],
-            icon=getattr(self.app, '_icon_sources', {}).get('tem'))
+            actions=[(T('添加 TIFF'), self.add_files, True), (T('示例'), self.sample, False)],
+            icon='tem')
         self.mode = tk.StringVar(self, value='move')
         self.switch.set('tem')
 
@@ -1003,6 +1011,9 @@ class TEMView(ttk.Frame):
     def draw_preview(self, quick=False):
         self.switch.set(self.view)
         cw, ch = self.canvas.winfo_width(), self.canvas.winfo_height()
+        export_btn = getattr(self, 'export_tem_btn', None)
+        if export_btn is not None and export_btn.winfo_exists():
+            export_btn.state(['!disabled'] if self.current is not None else ['disabled'])
         if self.preview_image is None:
             self.canvas.delete('all')
             self.image_item = None
@@ -1092,6 +1103,9 @@ class TEMView(ttk.Frame):
         self.draw_preview()
 
     def zoom_preview(self, factor, anchor=None):
+        export_btn = getattr(self, 'export_tem_btn', None)
+        if export_btn is not None and export_btn.winfo_exists():
+            export_btn.state(['!disabled'] if self.current is not None else ['disabled'])
         if self.preview_image is None:
             return
         scale, ox, oy = self.transform
@@ -1653,6 +1667,9 @@ class TEMView(ttk.Frame):
             self.select_file()
         elif csv_path:
             self.refresh_distribution(quiet=True)
+        export_btn = getattr(self, 'export_tem_btn', None)
+        if export_btn is not None and export_btn.winfo_exists():
+            export_btn.state(['!disabled'] if self.current is not None else ['disabled'])
         if self.preview_image is None:
             self.draw_preview()
         self.say(T('项目已打开'), 'ok')

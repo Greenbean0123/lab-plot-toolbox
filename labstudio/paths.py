@@ -9,10 +9,18 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 
 APP_NAME = '科研绘图工具箱'
-APP_VERSION = '0.1.9'
+APP_VERSION = '0.1.10'
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 ASSETS = Path(__file__).resolve().parent / 'assets'
 DEMO_DATA = PROJECT_DIR / 'demo-data'
+TOOL_ALIASES = {'xrefine': 'rietveld'}
+
+
+def canonical_tool(key):
+    if not key:
+        return None
+    norm = str(key).strip().lower()
+    return TOOL_ALIASES.get(norm, norm)
 
 
 def local_root():
@@ -118,6 +126,9 @@ class Preferences:
                 self.values = {}
         except (OSError, ValueError):
             self.values = {}
+        tool = self.values.get('tool')
+        if isinstance(tool, str):
+            self.values['tool'] = TOOL_ALIASES.get(tool.strip().lower(), tool)
 
     def get(self, key, default=None):
         return self.values.get(key, default)
@@ -128,3 +139,45 @@ class Preferences:
             write_json_atomic(self.path, self.values)
         except OSError:
             pass
+
+    def _recent_buckets(self):
+        buckets = self.values.get('recent')
+        return buckets if isinstance(buckets, dict) else {}
+
+    def _recent_paths(self, bucket):
+        paths = self._recent_buckets().get(bucket)
+        if isinstance(paths, list):
+            yield from (path for path in paths if isinstance(path, str) and path.strip() and '\0' not in path)
+
+    def recent(self, bucket: str, *, existing_only: bool = True, limit: int = 8) -> list[str]:
+        if limit <= 0:
+            return []
+        found = []
+        for path in self._recent_paths(bucket):
+            with suppress(OSError):
+                if not existing_only or Path(path).exists():
+                    found.append(path)
+                    if len(found) == limit:
+                        break
+        return found
+
+    def remember_recent(self, bucket: str, path, *, limit: int = 8) -> list[str]:
+        resolved = str(Path(path).expanduser().resolve())
+        paths, seen = [], set()
+        for entry in [resolved, *self._recent_paths(bucket)]:
+            if len(paths) >= limit:
+                break
+            key = os.path.normcase(entry)
+            if key not in seen:
+                paths.append(entry)
+                seen.add(key)
+        buckets = dict(self._recent_buckets())
+        buckets[bucket] = paths
+        self.set('recent', buckets)
+        return paths
+
+    def clear_recent(self, bucket: str) -> None:
+        buckets = dict(self._recent_buckets())
+        if bucket in buckets:
+            del buckets[bucket]
+            self.set('recent', buckets)

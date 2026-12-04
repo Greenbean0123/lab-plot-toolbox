@@ -108,7 +108,7 @@ def _copy_dib(hwnd, dib):
 class ScrollPanel(ttk.Frame):
     """Vertical scrolling container. Mouse-wheel routing is installed once by the shell."""
 
-    def __init__(self, parent, theme, padding=(14, 12, 10, 22)):
+    def __init__(self, parent, theme, padding=(11, 6, 9, 20)):
         super().__init__(parent, style='Canvas.TFrame')
         self.theme = theme
         self.canvas = tk.Canvas(self, highlightthickness=0, borderwidth=0)
@@ -195,7 +195,7 @@ class Segmented(ttk.Frame):
         self._focused = False
         d = theme.d
         self.bar = tk.Canvas(self, highlightthickness=0, borderwidth=0, height=self._height(), cursor='hand2', takefocus=1)
-        self.bar.pack(fill='x', padx=d(14), pady=(d(4), d(6)))
+        self.bar.pack(fill='x', padx=d(18), pady=(d(2), d(6)))
         self.holder = ttk.Frame(self, style='Canvas.TFrame')
         self.holder.pack(fill='both', expand=True)
         self.holder.rowconfigure(0, weight=1)
@@ -260,18 +260,18 @@ class Segmented(ttk.Frame):
             self._geom_key = key
             outline = c['accent'] if self._focused else None
             self._images['track'] = ImageTk.PhotoImage(
-                self.theme.flat(rounded((width, height), d(9), c['field'], outline=outline, width=d(1.2)), 'canvas'),
+                self.theme.flat(rounded((width, height), d(9), c['track'], outline=outline, width=d(1.2)), 'canvas'),
                 master=self.bar)
-            pill = rounded((max(4, round(seg - 2 * inset)) + 2, height - 2 * inset + 2), d(7), c['seg_active'],
-                           outline=c['strong_border'] if self.theme.mode == 'dark' else None,
-                           shadow=(c['shadow'], 1.2, 0.5), inset=1)
-            self._images['pill'] = ImageTk.PhotoImage(self.theme.flat(pill, 'field'), master=self.bar)
+            pill = rounded((max(4, round(seg - 2 * inset)) + 6, height - 2 * inset + 6), d(7), c['seg_active'],
+                           outline=c['strong_border'] if self.theme.mode == 'dark' else c['border'],
+                           shadow=(c['shadow'], 0.9, 0.4), inset=3)
+            self._images['pill'] = ImageTk.PhotoImage(self.theme.flat(pill, 'track'), master=self.bar)
         self.bar.delete('all')
         self.items = []
         self.bar.create_image(0, 0, anchor='nw', image=self._images['track'])
         if self._anim is None and self.current is not None:
             self.pill_x = self._target(self.current)
-        self.pill = self.bar.create_image(self.pill_x - 1, inset - 1, anchor='nw', image=self._images['pill'])
+        self.pill = self.bar.create_image(self.pill_x - 3, inset - 3, anchor='nw', image=self._images['pill'])
         for i, title in enumerate(self.titles):
             self.items.append(self.bar.create_text((i + .5) * seg, height / 2, text=title))
         self.restyle()
@@ -318,7 +318,7 @@ class Segmented(ttk.Frame):
             self._anim = None
         if self.items:
             self.pill_x = self._target(index)
-            self.bar.coords(self.pill, self.pill_x - 1, self.theme.d(4) - 1)
+            self.bar.coords(self.pill, self.pill_x - 3, self.theme.d(4) - 3)
             self.bar.update_idletasks()
         self.show_page(index)
 
@@ -350,12 +350,56 @@ class PreviewSwitch(ttk.Frame):
             button.configure(style='PreviewSegActive.TButton' if key == value else 'PreviewSeg.TButton')
 
 
-def section(parent, title, hint=None, first=False):
-    """A white rounded card with a heading; returns the frame for its contents."""
-    d = _theme_of(parent).d if _theme_of(parent) else (lambda v: v)
-    card = ttk.Frame(parent, style='Card.TFrame', padding=(d(18), d(14), d(18), d(18)))
-    card.pack(fill='x', pady=(0 if first else d(4), d(8)))
-    ttk.Label(card, text=title, style='Section.TLabel').pack(anchor='w', pady=(0, d(8)))
+def styled_menu(parent, theme):
+    """Build a crisp flat tk.Menu matching the active light or dark palette."""
+    c = theme.c
+    kw = dict(tearoff=False, font=theme.fonts['body'], background=c['surface'], foreground=c['text'],
+              activebackground=c['accent_soft'], activeforeground=c['text'],
+              disabledforeground=c['faint'], relief='flat', borderwidth=1, activeborderwidth=0)
+    try:
+        menu = tk.Menu(parent, selectcolor=c['accent'], **kw)
+    except tk.TclError:
+        menu = tk.Menu(parent, tearoff=False)
+    return menu
+
+
+def _populate_menu(menu, theme, items):
+    for item in items:
+        if item is None:
+            menu.add_separator()
+            continue
+        if item[0] == 'submenu':
+            _, label, subitems = item
+            sub = styled_menu(menu, theme)
+            if subitems:
+                _populate_menu(sub, theme, subitems)
+                menu.add_cascade(label=label, menu=sub)
+            else:
+                menu.add_command(label=label, state='disabled')
+            continue
+        if len(item) == 2:
+            label, cmd = item
+            enabled = True
+        else:
+            label, cmd, enabled = item
+        menu.add_command(label=label, command=cmd, state='normal' if enabled else 'disabled')
+
+
+def section(parent, title, hint=None, first=False, tip=None):
+    """A soft-elevated rounded card with a heading (and optional '?' hover tooltip); returns the body frame."""
+    theme = _theme_of(parent)
+    d = theme.d if theme else (lambda v: v)
+    card = ttk.Frame(parent, style='Card.TFrame', padding=(d(18), d(13), d(18), d(16)))
+    card.pack(fill='x', pady=(0 if first else d(1), d(4)))
+    if tip and theme is not None:
+        head = ttk.Frame(card)
+        head.pack(fill='x', pady=(0, d(8)))
+        ttk.Label(head, text=title, style='Section.TLabel').pack(side='left', anchor='w')
+        badge = ttk.Label(head, image=theme.icon('help.faint'), cursor='question_arrow')
+        badge.pack(side='right', padx=(d(6), 0))
+        Tooltip(badge, tip, side='top')
+    else:
+        ttk.Label(card, text=title, style='Section.TLabel').pack(anchor='w', pady=(0, d(8)))
     if hint:
         globals()['hint'](card, hint, pady=(0, d(8)))
     body = ttk.Frame(card)
@@ -479,6 +523,21 @@ class Form(ttk.Frame):
         widget.bind('<Configure>', lambda e: None)
         self.row += 1
         return widget
+
+    def switch(self, text, var, command=None, *, onvalue=None, offvalue=None):
+        """Apple-style right-aligned pill toggle switch supporting BooleanVar or StringVar ('Yes'/'No')."""
+        self._label(text)
+        if isinstance(var, tk.BooleanVar) and onvalue is None and offvalue is None:
+            onvalue, offvalue = True, False
+        else:
+            onvalue = 'Yes' if onvalue is None else onvalue
+            offvalue = 'No' if offvalue is None else offvalue
+        holder = ttk.Frame(self)
+        toggle = ttk.Checkbutton(holder, style='Switch.TCheckbutton', variable=var,
+                                 onvalue=onvalue, offvalue=offvalue, command=command, cursor='hand2')
+        toggle.pack(side='right')
+        holder.toggle = toggle
+        return self._place(holder)
 
     def widget(self, text, widget):
         if text:
@@ -702,7 +761,7 @@ class ToolLayout:
         self.controls_width = controls_width
         self._last_factor = theme.factor
         view.configure(style='Canvas.TFrame')
-        header = ttk.Frame(view, padding=theme.pad(28, 18, 24, 10), style='Canvas.TFrame')
+        header = ttk.Frame(view, padding=theme.pad(18, 18, 20, 10), style='Canvas.TFrame')
         header.pack(fill='x')
         self.header = header
         # Actions are packed first so they keep their full width; the subtitle wraps or hides when cramped.
@@ -718,9 +777,8 @@ class ToolLayout:
         self._sub_visible = True
         header.bind('<Configure>', self._adapt_header)
         sub.bind('<Configure>', self._adapt_subtitle)
-        # The divider between settings and preview: a visible line that brightens under the pointer; while dragging
-        # an accent guide line follows the mouse and the panes are resized once, on release.
-        self.split = tk.PanedWindow(view, orient='horizontal', sashwidth=max(2, theme.d(3)), sashrelief='flat',
+        # Razor-thin 1 px hairline divider between settings and preview; brightens to accent under the pointer.
+        self.split = tk.PanedWindow(view, orient='horizontal', sashwidth=max(1, round(theme.dpi)), sashrelief='flat',
                                     opaqueresize=False, borderwidth=0, showhandle=False, sashcursor='sb_h_double_arrow',
                                     proxyrelief='flat', proxyborderwidth=0)
         self._sash_hover = False
@@ -803,10 +861,36 @@ class ToolLayout:
             self._sash_hover = value
             self.paint()
 
-    def action(self, text, command, accent=False):
-        button = ttk.Button(self.actions, text=text, width=0, command=command,
-                            style='HeadAccent.TButton' if accent else 'Head.TButton')
-        button.pack(side='right', padx=(self.theme.d(8), 0))
+    def action(self, text, command, accent=False, *, icon=None, tooltip=None, style=None):
+        kw = {'style': style or ('HeadAccent.TButton' if accent else 'Head.TButton')}
+        if icon is not None:
+            kw['image'] = self.theme.icon(icon) if isinstance(icon, str) else icon
+            if text:
+                kw['compound'] = 'left'
+        button = ttk.Button(self.actions, text=(' ' + text if icon and text else text), width=0, command=command, **kw)
+        button.pack(side='right', padx=(self.theme.d(6), 0))
+        if tooltip:
+            Tooltip(button, tooltip, side='top')
+        return button
+
+    def menu_action(self, text, items, *, accent=False, icon=None, tooltip=None, style=None):
+        """Compact dropdown button opening a themed popup menu right beneath itself."""
+        button = None
+
+        def open_menu():
+            if button is None or not button.winfo_exists():
+                return
+            resolved = items() if callable(items) else items
+            menu = styled_menu(button, self.theme)
+            _populate_menu(menu, self.theme, resolved)
+            x = button.winfo_rootx()
+            y = button.winfo_rooty() + button.winfo_height() + self.theme.d(4)
+            try:
+                menu.tk_popup(x, y)
+            finally:
+                menu.grab_release()
+
+        button = self.action(text, open_menu, accent=accent, icon=icon, tooltip=tooltip, style=style)
         return button
 
 
@@ -893,9 +977,9 @@ def enable_tree_reorder(tree, on_reorder, skip_columns=('#1',), on_delete=None, 
 
 
 class PlotToolbar(ttk.Frame):
-    """Themed replacement for matplotlib's toolbar: reset, pan, zoom and cursor readout."""
+    """Centered floating capsule toolbar for matplotlib plots: reset, pan, zoom, optional copy, and cursor readout."""
 
-    def __init__(self, parent, theme, canvas):
+    def __init__(self, parent, theme, canvas, *, on_copy=None):
         super().__init__(parent, style='Preview.TFrame')
         from matplotlib.backends.backend_tkagg import NavigationToolbar2Tk
         message = tk.StringVar(self, value='')
@@ -906,13 +990,32 @@ class PlotToolbar(ttk.Frame):
 
         self.nav = Hidden(canvas, parent, pack_toolbar=False)  # never packed; provides pan/zoom logic
         self.buttons = {}
-        for key, text, command in (('home', T('复位视图'), self.home), ('pan', T('平移'), lambda: self.mode('pan')),
-                                   ('zoom', T('框选放大'), lambda: self.mode('zoom'))):
-            button = ttk.Button(self, text=' ' + text, width=0, image=theme.icon(key), compound='left',
-                                style='PreviewTool.TButton', command=command)
-            button.pack(side='left', padx=(0, theme.d(4)))
+        d = theme.d
+        self.columnconfigure(0, weight=1)
+        self.columnconfigure(1, weight=0)
+        self.columnconfigure(2, weight=1)
+        pill = ttk.Frame(self, style='FloatPill.TFrame', padding=(d(12), d(6)))
+        pill.grid(row=0, column=1, pady=(d(2), d(2)))
+        self.pill = pill
+        inner = ttk.Frame(pill, style='TFrame')
+        inner.pack(fill='both', expand=True)
+        for key, text, command in (('home', T('复位'), self.home), ('pan', T('平移'), lambda: self.mode('pan')),
+                                   ('zoom', T('框选'), lambda: self.mode('zoom'))):
+            button = ttk.Button(inner, text=' ' + text, width=0, image=theme.icon(key), compound='left',
+                                style='PillTool.TButton', command=command)
+            button.pack(side='left', padx=(0, d(2)))
             self.buttons[key] = button
-        ttk.Label(self, textvariable=message, style='Preview.TLabel').pack(side='right')
+        Tooltip(self.buttons['home'], T('复位视图'), side='top')
+        Tooltip(self.buttons['zoom'], T('框选放大'), side='top')
+        if on_copy is not None:
+            ttk.Frame(inner, style='Divider.TFrame', width=1).pack(side='left', fill='y', padx=d(6), pady=d(3))
+            copy_btn = ttk.Button(inner, text=' ' + T('复制'), width=0, image=theme.icon('copy'), compound='left',
+                                  style='PillTool.TButton', command=on_copy)
+            copy_btn.pack(side='left')
+            Tooltip(copy_btn, T('复制高清图片到剪贴板'), side='top')
+            self.buttons['copy'] = copy_btn
+        readout = ttk.Label(self, textvariable=message, style='Preview.TLabel', font=theme.fonts['mono_small'], anchor='e')
+        readout.grid(row=0, column=2, sticky='e', padx=(d(8), d(6)))
 
     def reset_history(self):
         """Clear old zoom history after a full figure rebuild while keeping the toolbar alive."""
@@ -926,7 +1029,7 @@ class PlotToolbar(ttk.Frame):
         getattr(self.nav, name)()
         active = str(self.nav.mode).lower()
         for key in ('pan', 'zoom'):
-            self.buttons[key].configure(style='PreviewSegActive.TButton' if key in active else 'PreviewTool.TButton')
+            self.buttons[key].configure(style='PillActive.TButton' if key in active else 'PillTool.TButton')
 
 
 def figure_canvas(figure, master):
@@ -997,7 +1100,7 @@ class Tooltip:
             return
         self.window = tk.Toplevel(self.widget)
         self.window.wm_overrideredirect(True)
-        label = ttk.Label(self.window, text=self.text, style='Tooltip.TLabel')
+        label = ttk.Label(self.window, text=self.text, style='Tooltip.TLabel', wraplength=280, justify='left')
         label.pack()
         self.window.update_idletasks()
         w = self.widget
@@ -1022,39 +1125,105 @@ class Tooltip:
 
 
 class EmptyState(ttk.Frame):
-    """Centered preview placeholder card with quick-action buttons and drag-and-drop guidance."""
+    """Centered preview placeholder card with monochrome icon badge, quick actions and drop guidance."""
 
     def __init__(self, parent, theme, title, actions=(), icon=None):
-        super().__init__(parent, style='Card.TFrame', padding=theme.pad(32, 26))
+        super().__init__(parent, style='Card.TFrame', padding=theme.pad(36, 30))
         self.theme = theme
         self._icon_source = icon
         self._icon_photo = None
         self._icon_label = None
+        self.action_buttons = []
         if icon is not None:
             self._icon_label = ttk.Label(self)
-            self._icon_label.pack(pady=(0, theme.d(12)))
+            self._icon_label.pack(pady=(0, theme.d(14)))
             self._render_icon()
-            theme.subscribe(self._render_icon)
-        ttk.Label(self, text=title, style='H2.TLabel', justify='center', wraplength=theme.px(360)).pack()
+            theme.subscribe(self._render_icon, owner=self)
+        ttk.Label(self, text=title, style='H2.TLabel', justify='center', wraplength=theme.px(340)).pack()
         ttk.Label(self, text=T('支持将文件或文件夹直接拖入窗口打开'), style='Hint.TLabel', justify='center').pack(
-            pady=(theme.d(6), theme.d(16) if actions else 0))
+            pady=(theme.d(6), theme.d(18) if actions else 0))
         if actions:
             row = ttk.Frame(self)
             row.pack()
             for i, (label, cmd, primary) in enumerate(actions):
-                ttk.Button(row, text=label, width=0, style='Accent.TButton' if primary else 'TButton',
-                           command=cmd).pack(side='left', padx=(0 if i == 0 else theme.d(8), 0))
+                btn = ttk.Button(row, text=label, width=0, style='Accent.TButton' if primary else 'TButton',
+                                 command=cmd)
+                btn.pack(side='left', padx=(0 if i == 0 else theme.d(8), 0))
+                self.action_buttons.append(btn)
 
     def _render_icon(self):
         if self._icon_label is None or not self._icon_label.winfo_exists():
             return
-        if isinstance(self._icon_source, Image.Image):
+        if isinstance(self._icon_source, str):
+            from .theme import rounded
+            bs = self.theme.px(52)
+            bg = rounded((bs, bs), self.theme.d(14), self.theme.c['subtle'], self.theme.c['border'],
+                         max(1, self.theme.d(1)))
+            glyph = self.theme.draw_icon(f'tool.{self._icon_source}', self.theme.px(26), self.theme.c['muted'])
+            offset = (bs - glyph.width) // 2
+            bg.alpha_composite(glyph, (offset, offset))
+            self._icon_photo = ImageTk.PhotoImage(self.theme.flat(bg, 'surface'), master=self)
+            self._icon_label.configure(image=self._icon_photo)
+        elif isinstance(self._icon_source, Image.Image):
             s = self.theme.px(36)
             self._icon_photo = ImageTk.PhotoImage(self._icon_source.resize((s, s), Image.Resampling.LANCZOS), master=self)
             self._icon_label.configure(image=self._icon_photo)
         else:
             self._icon_photo = self._icon_source
             self._icon_label.configure(image=self._icon_photo)
+
+
+class ShortcutDialog(tk.Toplevel):
+    """Compact keyboard shortcut reference modal (Ctrl+/ or ⌘/)."""
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.withdraw()
+        self.app = app
+        self.theme = app.theme
+        self.title(T('快捷键'))
+        self.transient(app)
+        self.resizable(False, False)
+        d = self.theme.d
+        outer = ttk.Frame(self, style='Canvas.TFrame', padding=(d(18), d(16), d(18), d(16)))
+        outer.pack(fill='both', expand=True)
+        ttk.Label(outer, text=T('快捷键'), style='H2.TLabel', background=self.theme.c['canvas']).pack(
+            anchor='w', padx=d(6), pady=(0, d(8)))
+        card = ttk.Frame(outer, style='Card.TFrame', padding=(d(18), d(12), d(18), d(12)))
+        card.pack(fill='both', expand=True)
+        mac = sys.platform == 'darwin'
+        mod = '⌘' if mac else 'Ctrl+'
+        rows = [
+            (f'{mod}O', T('打开文件或项目')),
+            (f'{mod}S', T('保存项目或导出图片')),
+            ('⇧⌘C' if mac else 'Ctrl+Shift+C', T('复制高清图片')),
+            ('⌘R' if mac else 'F5', T('刷新预览')),
+            (f'{mod}Z', T('撤销')),
+            ('⇧⌘Z' if mac else 'Ctrl+Y', T('重做')),
+            (f'{mod}1 – 5', T('切换工具')),
+            (f'{mod},', T('打开设置')),
+            (f'{mod}/', T('显示此快捷键列表')),
+        ]
+        card.columnconfigure(1, weight=1)
+        for i, (keys, desc) in enumerate(rows):
+            if i:
+                ttk.Frame(card, style='Divider.TFrame', height=1).grid(
+                    row=2 * i - 1, column=0, columnspan=2, sticky='ew', pady=d(4))
+            ttk.Label(card, text=desc).grid(row=2 * i, column=0, sticky='w', padx=(0, d(28)), pady=d(2))
+            badge = ttk.Frame(card, style='Tile.TFrame', padding=(d(8), d(2)))
+            badge.grid(row=2 * i, column=1, sticky='e', pady=d(2))
+            ttk.Label(badge, text=keys, style='Subtle.TLabel', font=self.theme.fonts['mono_small']).pack()
+        self.configure(background=self.theme.c['canvas'])
+        self.bind('<Escape>', lambda e: self.destroy())
+        self.bind('<FocusOut>', lambda e: None)
+        self.update_idletasks()
+        min_y = 32 if mac else 0
+        x = app.winfo_rootx() + (app.winfo_width() - self.winfo_reqwidth()) // 2
+        y = app.winfo_rooty() + max(24, (app.winfo_height() - self.winfo_reqheight()) // 3)
+        self.geometry(f'+{max(0, x)}+{max(min_y, y)}')
+        self.deiconify()
+        self.theme.sync_window_chrome(self)
+        self.focus_set()
 
 
 class DropZone(tk.Canvas):

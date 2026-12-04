@@ -50,7 +50,16 @@ GATE_REASONS = {
 }
 PLOT_DEFAULTS = dict(title='', width_cm='18', height_cm='11.5', font_size='10', subtract_bkg=False,
                      show_phase_curves=False, zoom_min='', zoom_max='')
-FIT_TASK = 'xrefine_fit'
+FIT_TASK = 'rietveld_fit'
+PROJECT_SUFFIX = '.rietveld.json'
+PROJECT_SUFFIXES = ('.rietveld.json', '.xrefine.json')
+
+
+def _is_project_path(path):
+    helper = getattr(core, 'is_project_file', None)
+    if callable(helper):
+        return bool(helper(path))
+    return Path(path).name.lower().endswith(PROJECT_SUFFIXES)
 HISTORY_LIMIT = 25
 EXPORT_DPI = 300
 PIXEL_LIMIT = 100_000_000
@@ -166,7 +175,7 @@ def _display(value, sigma=None, digits=4):
 
 
 def _check(value):
-    return '☑' if value else '☐'
+    return '●' if value else '○'
 
 
 class _FitToken:
@@ -185,8 +194,8 @@ class _FitToken:
             self.runner_token.progress(value, message)
 
 
-class XRefineView(ttk.Frame):
-    TITLE = 'XRefine 粉末精修'
+class RietveldView(ttk.Frame):
+    TITLE = 'Rietveld 粉末精修'
 
     def __init__(self, parent, app):
         super().__init__(parent)
@@ -209,14 +218,11 @@ class XRefineView(ttk.Frame):
         self._geometry_open = True
         self.fit_buttons, self.step_buttons = [], []
 
-        layout = ToolLayout(self, self.theme, T(self.TITLE), T('粉末衍射拟合、定量物相分析与晶体结构查看'),
-                            controls_width=448)
+        layout = ToolLayout(self, self.theme, T(self.TITLE), T('粉末衍射精修、定量物相分析与晶体结构查看'),
+                            controls_width=442)
         self.fit_buttons.append(layout.action(T('开始精修 (Fit)'), self.toggle_fit, accent=True))
         self.step_buttons.append(layout.action(T('单步阶段'), self.step_fit))
-        self.demo_button = layout.action(T('示例'), self.load_demo)
-        self.save_button = layout.action(T('保存项目…'), self.save_project)
-        self.open_button = layout.action(T('打开项目…'), self.open_project)
-        self._lock_during_fit.extend((self.demo_button, self.open_button))
+        self.project_menu_button = layout.menu_action(T('项目 ▾'), self._project_menu_items)
         self.pages = Segmented(layout.controls, self.theme)
         self.pages.pack(fill='both', expand=True)
         self.build_data(self.pages.add(T_short('数据与仪器')))
@@ -224,10 +230,41 @@ class XRefineView(ttk.Frame):
         self.build_diagnostics(self.pages.add(T_short('精修与诊断')))
         self.build_export(self.pages.add(T_short('图形与导出')))
         self.build_preview(layout.preview)
+        self.demo_button = self.empty.action_buttons[0]
+        self._lock_during_fit.append(self.demo_button)
         self._sync_inputs()
         self._refresh()
         self.theme.subscribe(self.paint, owner=self)
         self.paint()
+
+    def _project_menu_items(self):
+        idle = self._fit_stop is None
+        has_data = bool(self._has_data() or self.project_path)
+        has_result = self.result is not None
+        has_phase = self._phase() is not None
+        prefs = getattr(self.app, 'prefs', None)
+        recent_fn = getattr(prefs, 'recent', None)
+        recents = recent_fn('rietveld_projects') if callable(recent_fn) else []
+        recent_items = [(Path(p).name, lambda path=p: self.open_project(path), idle) for p in recents]
+        if recent_items and callable(getattr(prefs, 'clear_recent', None)):
+            recent_items.extend([None, (T('清空最近记录'), lambda: prefs.clear_recent('rietveld_projects'))])
+        return [
+            (T('打开项目…'), self.open_project, idle),
+            (T('保存项目…'), self.save_project, idle and has_data),
+            ('submenu', T('最近打开'), recent_items),
+            None,
+            (T('PbSO₄ 示例'), self.load_demo, idle),
+            None,
+            (T('导出精修图…'), self.export_figure, has_result),
+            (T('导出精修 CIF…'), self.export_cif, has_phase),
+            (T('导出全部结果表 (CSV)…'), self.export_results, has_result),
+            (T('复制图片'), self.copy_image, has_result or has_phase),
+        ]
+
+    def _remember_project(self, path):
+        remember = getattr(getattr(self.app, 'prefs', None), 'remember_recent', None)
+        if callable(remember):
+            remember('rietveld_projects', path)
 
     def _var(self, key, value):
         var_type = tk.BooleanVar if isinstance(value, bool) else tk.StringVar
@@ -252,9 +289,10 @@ class XRefineView(ttk.Frame):
         self._input(end, label, high, pair.entries[1], _finite)
 
     def build_data(self, page):
-        data = section(page, T('衍射数据'), first=True)
+        data = section(page, T('衍射数据'), first=True,
+                       tip=T('剔除区间格式例如 28.1–28.6, 44.0–45.2。支持直接将衍射谱、CIF、.instprm/.prm 或项目文件拖入窗口。'))
         self.drop = DropZone(data, self.theme, T('导入衍射谱…'), T('CSV / XY / XYE / XRA / DAT / TXT / ASC'),
-                             self.import_pattern, height=66)
+                             self.import_pattern, height=62)
         self.drop.pack(fill='x')
         self.pattern_info = tk.StringVar(self)
         hint(data, '').configure(textvariable=self.pattern_info)
@@ -264,9 +302,8 @@ class XRefineView(ttk.Frame):
         var = tk.StringVar(self)
         self._input('weight_mode', label, var, form.choice(label, var, WEIGHT_MODES))
         self._entry(form, 'exclude', T('剔除区间 (°)'), _exclusions)
-        hint(data, T('例如 28.1–28.6, 44.0–45.2'))
 
-        instrument = section(page, T('仪器参数'))
+        instrument = section(page, T('仪器参数'), tip=T('单波长仪器可将 λ₂ 留空。导入 .instprm/.prm 可自动标定仪器峰宽。'))
         form = Form(instrument, self.theme, label_width=13)
         self.preset = tk.StringVar(self)
         preset = form.choice(T('仪器模板'), self.preset, PRESETS)
@@ -279,7 +316,6 @@ class XRefineView(ttk.Frame):
                    'kalpha_ratio': _nonnegative, 'sh_l': _nonnegative}
         for key, label in INSTRUMENT_FIELDS:
             self._entry(form, key, T(label), parsers.get(key, _finite))
-        hint(instrument, T('单波长仪器可将 λ₂ 留空。'))
         for key, label in (('refine_zero', T('精修零点偏移')),
                            ('refine_displacement', T('精修样品位移')),
                            ('refine_instrument_uvw', T('精修仪器峰宽 (U/V/W/SH/L)'))):
@@ -287,7 +323,7 @@ class XRefineView(ttk.Frame):
             self._input(key, label, var, form.check(label, var))
         self.instrument_warning = tk.StringVar(self)
         self.instrument_warning_label = hint(instrument, '')
-        self.instrument_warning_label.configure(textvariable=self.instrument_warning, style='XRefineWarning.TLabel')
+        self.instrument_warning_label.configure(textvariable=self.instrument_warning, style='RietveldWarning.TLabel')
         self.instrument_warning_label.pack_forget()
 
         background = section(page, T('背景模型'))
@@ -335,7 +371,8 @@ class XRefineView(ttk.Frame):
         return tree
 
     def build_phases(self, page):
-        phases = section(page, T('物相列表'), first=True)
+        phases = section(page, T('物相列表'), first=True,
+                         tip=T('质量分数 wt% 在已启用的 Rietveld 晶相内归一化（不含 Le Bail 与非晶相）。'))
         self.phase_tree = self._tree(phases, (
             ('enabled', T('启用'), 45), ('name', T('物相'), 88), ('spacegroup', T('空间群'), 67),
             ('mode', T('模式'), 69), ('weight', T('wt% ± σ'), 81),
@@ -343,9 +380,9 @@ class XRefineView(ttk.Frame):
         self.phase_tree.bind('<<TreeviewSelect>>', self._phase_selected)
         self.phase_tree.bind('<Button-1>', self._phase_click)
         self.phase_tree.bind('<space>', self._toggle_phase_key)
-        hint(phases, T('质量分数 wt% 在已启用的 Rietveld 晶相内归一化（不含 Le Bail 与非晶相）。'), pady=(4, 0))
-        row = button_row(phases, [(T('添加 CIF…'), self.add_cif), (T('移除'), self.remove_phase)], pady=(8, 4))
+        row = button_row(phases, [(T('添加 CIF'), self.add_cif), (T('移除'), self.remove_phase)], pady=(8, 4))
         add, remove = row.winfo_children()
+        add.configure(style='SoftAccent.TButton')
         self._lock_during_fit.append(add)
         self._phase_controls.append(remove)
         form = Form(phases, self.theme)
@@ -355,7 +392,7 @@ class XRefineView(ttk.Frame):
         self._phase_controls.append(mode)
         self.warning = tk.StringVar(self)
         self.warning_label = hint(phases, '')
-        self.warning_label.configure(textvariable=self.warning, style='XRefineWarning.TLabel')
+        self.warning_label.configure(textvariable=self.warning, style='RietveldWarning.TLabel')
 
         cell = section(page, T('晶胞与择优取向'))
         lattice = ttk.Frame(cell)
@@ -367,7 +404,7 @@ class XRefineView(ttk.Frame):
             ttk.Label(lattice, text=T(label), style='Muted.TLabel').grid(row=row, column=col, sticky='w',
                                                                       padx=(0, self.theme.d(5)))
             self.cell_values[key] = tk.StringVar(self)
-            ttk.Label(lattice, textvariable=self.cell_values[key]).grid(
+            ttk.Label(lattice, textvariable=self.cell_values[key], style='MonoSmall.TLabel').grid(
                 row=row, column=col + 1, sticky='w', pady=self.theme.d(2))
         self.profile_summary = tk.StringVar(self, value='—')
         profile_row = ttk.Frame(cell)
@@ -389,7 +426,8 @@ class XRefineView(ttk.Frame):
         form.widget(T('March–Dollase 比值'), ttk.Label(form, textvariable=self.orientation_ratio))
         self._phase_controls.append(self.hkl_entry)
 
-        atoms = section(page, T('原子位点'))
+        atoms = section(page, T('原子位点'),
+                        tip=T('点击精修列切换勾选状态。对称性固定的坐标以 — 标记。'))
         self.atom_tree = self._tree(atoms, (
             ('label', T('位点'), 58), ('xyz', T('精修 xyz'), 65), ('u_flag', T('精修 Uiso'), 69),
             ('x', T('x'), 58), ('y', T('y'), 58), ('z', T('z'), 58),
@@ -401,19 +439,31 @@ class XRefineView(ttk.Frame):
         row = button_row(atoms, [(T('全选精修'), lambda: self._set_atom_flags(True)),
                                  (T('全取消'), lambda: self._set_atom_flags(False))], pady=(8, 0))
         self._phase_controls.extend(row.winfo_children())
-        hint(atoms, T('点击精修列切换勾选状态。对称性固定的坐标以 — 标记。'))
 
     def build_diagnostics(self, page):
+        d = self.theme.d
         body = section(page, T('拟合指标'), first=True)
+        grid = ttk.Frame(body)
+        grid.pack(fill='x')
         self.metric_values = {}
         for i, (key, label) in enumerate(METRICS.items()):
             row, col = divmod(i, 2)
-            tile = ttk.Frame(body, style='Subtle.TFrame', padding=self.theme.pad(12, 8))
-            tile.grid(row=row, column=col, padx=self.theme.d(4), pady=self.theme.d(4), sticky='nsew')
-            body.columnconfigure(col, weight=1, uniform='metric')
+            tile = ttk.Frame(grid, style='Tile.TFrame', padding=self.theme.pad(12, 9))
+            tile.grid(row=row, column=col, padx=(0 if col == 0 else d(4), d(4) if col == 0 else 0),
+                      pady=d(3), sticky='nsew')
+            grid.columnconfigure(col, weight=1, uniform='metric')
             ttk.Label(tile, text=T(label), style='Subtle.TLabel').pack(anchor='w')
             self.metric_values[key] = tk.StringVar(self, value='—')
-            ttk.Label(tile, textvariable=self.metric_values[key], style='XRefineMetric.TLabel').pack(anchor='w')
+            ttk.Label(tile, textvariable=self.metric_values[key], style='RietveldMetric.TLabel').pack(anchor='w', pady=(d(2), 0))
+        self.quality_badge = ttk.Frame(body, style='BadgeInfo.TFrame', padding=self.theme.pad(11, 7))
+        self.quality_title_var = tk.StringVar(self, value='')
+        self.quality_advice_var = tk.StringVar(self, value='')
+        self.quality_title = ttk.Label(self.quality_badge, textvariable=self.quality_title_var, style='BadgeInfo.TLabel')
+        self.quality_title.pack(anchor='w')
+        self.quality_advice = ttk.Label(self.quality_badge, textvariable=self.quality_advice_var,
+                                        style='BadgeInfoSub.TLabel', wraplength=self.theme.px(340), justify='left')
+        self.quality_advice.pack(anchor='w', pady=(d(2), 0))
+        self.quality_badge.bind('<Configure>', lambda e: self.quality_advice.configure(wraplength=max(140, e.width - d(24))))
 
         fit = section(page, T('阶段精修'))
         self.fit_status = tk.StringVar(self)
@@ -422,6 +472,7 @@ class XRefineView(ttk.Frame):
         self.progress.pack(fill='x', pady=self.theme.pad(6, 8))
         row = button_row(fit, [(T('开始精修 (Fit)'), self.toggle_fit), (T('单步阶段'), self.step_fit)])
         fit_button, step_button = row.winfo_children()
+        fit_button.configure(style='SoftAccent.TButton')
         self.fit_buttons.append(fit_button)
         self.step_buttons.append(step_button)
         self.history_tree = self._tree(fit, (
@@ -431,10 +482,10 @@ class XRefineView(ttk.Frame):
         self.stage_detail = tk.StringVar(self)
         hint(fit, '').configure(textvariable=self.stage_detail)
         self.history_tree.bind('<<TreeviewSelect>>', self._stage_selected)
-        micro = section(page, T('尺寸与微应变'))
+        micro = section(page, T('尺寸与微应变'),
+                        tip=T('基于物相洛伦兹展宽估算相干衍射畴尺寸 (K=0.9) 与微应变；固定标定仪器峰宽时物理意义更可靠。'))
         self.micro_tree = self._tree(micro, (('phase', T('物相'), 95), ('nm', T('晶粒尺寸 (nm)'), 112),
                                             ('strain', T('微应变 (%)'), 111)), 4, selectmode='none')
-        hint(micro, T('基于物相洛伦兹展宽估算相干衍射畴尺寸 (K=0.9) 与微应变；固定标定仪器峰宽时物理意义更可靠。'))
 
     def build_export(self, page):
         body = section(page, T('Rietveld 图版式'), first=True)
@@ -443,7 +494,7 @@ class XRefineView(ttk.Frame):
                            ('height_cm', T('高度 (cm)')), ('font_size', T('字号 (pt)'))):
             self._plot_fields[key] = form.entry(label, self._var(key, PLOT_DEFAULTS[key]))
         for key, label in (('subtract_bkg', T('扣除背景显示')), ('show_phase_curves', T('显示分相拟合曲线'))):
-            form.check(label, self._var(key, PLOT_DEFAULTS[key]))
+            form.switch(label, self._var(key, PLOT_DEFAULTS[key]))
         pair = form.pair(T('局部放大 2θ (°)'), self._var('zoom_min', ''), self._var('zoom_max', ''))
         self._plot_fields['zoom_min'], self._plot_fields['zoom_max'] = pair.entries
         for variable in self.vars.values():
@@ -466,11 +517,11 @@ class XRefineView(ttk.Frame):
         self.plot_stage.pack(fill='both', expand=True)
         self.figure = Figure(figsize=(18 / 2.54, 11.5 / 2.54), dpi=100)
         self.canvas = figure_canvas(self.figure, self.plot_stage)
-        self.toolbar = PlotToolbar(self.plot_panel, self.theme, self.canvas)
+        self.toolbar = PlotToolbar(self.plot_panel, self.theme, self.canvas, on_copy=self.copy_figure)
         self.empty = EmptyState(self.plot_stage, self.theme, T('导入衍射谱与 CIF 结构以开始精修'),
                                 actions=[(T('PbSO₄ 示例'), self.load_demo, True),
-                                         (T('导入衍射谱与 CIF…'), self.import_data, False)],
-                                icon=getattr(self.app, '_icon_sources', {}).get('xrefine'))
+                                         (T('导入衍射谱与 CIF'), self.import_data, False)],
+                                icon='rietveld')
         self.plot_stage.bind('<Configure>', self._resize_plot)
         self.build_crystal(parent)
         self.switch_preview(self.preview_mode)
@@ -545,8 +596,8 @@ class XRefineView(ttk.Frame):
                                     ('show_labels', T('显示原子标签'), False)):
             variable = self._var(key, default)
             variable.trace_add('write', self.schedule_crystal)
-            toggle_items.append(ttk.Checkbutton(toggles, text=label, variable=variable,
-                                                style='XRefinePreview.TCheckbutton'))
+            toggle_items.append(ttk.Checkbutton(toggles, text='  ' + label, variable=variable,
+                                                style='RietveldPreview.TCheckbutton'))
         self._reflow_bar(toggles, toggle_items, gap_x=8, gap_y=2)
 
         actions, action_items = self._make_flow_bar(self.crystal_panel, pady=self.theme.pad(2, 2), gap_x=4, gap_y=2)
@@ -768,7 +819,7 @@ class XRefineView(ttk.Frame):
         try:
             result = self._evaluate(project, pattern) if pattern is not None else None
         except Exception as error:
-            self._error(T('XRefine'), error)
+            self._error(T('Rietveld'), error)
             return
         self._cancel_job('_input_job')
         self._push(destination, self._project_entry())
@@ -801,7 +852,7 @@ class XRefineView(ttk.Frame):
         if not self._can_edit():
             return False
         paths = [Path(path) for path in paths]
-        project_paths = [path for path in paths if path.name.lower().endswith('.xrefine.json')]
+        project_paths = [path for path in paths if _is_project_path(path)]
         patterns = [path for path in paths if path.suffix.lower() in PATTERNS]
         instruments = [path for path in paths if path.suffix.lower() in INSTRUMENT_FILES]
         cifs = [path for path in paths if path.suffix.lower() == '.cif']
@@ -855,6 +906,7 @@ class XRefineView(ttk.Frame):
             stale_reopened = bool(had_saved_result and not self.project.get('last_result'))
             if project_paths:
                 self.project_path = project_paths[0].resolve()
+                self._remember_project(self.project_path)
                 self._set_vars(plot)
                 if not modified:
                     self._mark_saved()
@@ -908,10 +960,11 @@ class XRefineView(ttk.Frame):
     def open_project(self, path=None):
         if not self._can_edit():
             return False
-        path = path or filedialog.askopenfilename(title=T('打开项目…'), parent=self,
-                                                  filetypes=[(T('XRefine 项目'), '*.xrefine.json')])
-        if path and not Path(path).name.lower().endswith('.xrefine.json'):
-            self._error(T('打开项目'), T('请选择扩展名为 .xrefine.json 的文件。'))
+        path = path or filedialog.askopenfilename(
+            title=T('打开项目…'), parent=self,
+            filetypes=[(T('Rietveld 项目'), '*.rietveld.json *.xrefine.json')])
+        if path and not _is_project_path(path):
+            self._error(T('打开项目'), T('请选择扩展名为 .rietveld.json 或 .xrefine.json 的文件。'))
             return False
         return bool(path and self._import_files([path]))
 
@@ -924,18 +977,24 @@ class XRefineView(ttk.Frame):
             return None
         if not self._edit_orientation():
             return None
-        path = path or self._choose_output(T('保存项目…'), '.xrefine.json', [(T('XRefine 项目'), '*.xrefine.json')],
-                                           self.project_path.name if self.project_path else None)
+        suggested = None
+        if self.project_path:
+            name = self.project_path.name
+            suggested = (name[:-len('.xrefine.json')] + PROJECT_SUFFIX
+                         if name.lower().endswith('.xrefine.json') else name)
+        path = path or self._choose_output(T('保存项目…'), PROJECT_SUFFIX,
+                                           [(T('Rietveld 项目'), '*.rietveld.json')], suggested)
         if not path:
             return None
         try:
-            if not Path(path).name.lower().endswith('.xrefine.json'):
-                raise ValueError(T('请选择扩展名为 .xrefine.json 的文件。'))
+            if not _is_project_path(path):
+                raise ValueError(T('请选择扩展名为 .rietveld.json 的文件。'))
             self._plot_options()
             self.project_path = core.save_project_file(dict(self.project, plot=self._plot_state()), path)
         except Exception as error:
             self._error(T('保存失败'), error)
             return None
+        self._remember_project(self.project_path)
         self._mark_saved()
         self.app.status(T('项目已保存'), 'ok')
         return self.project_path
@@ -959,7 +1018,7 @@ class XRefineView(ttk.Frame):
     def _is_supported_drop(path: Path) -> bool:
         return path.is_file() and (
             path.suffix.lower() in PATTERNS | INSTRUMENT_FILES | {'.cif'}
-            or path.name.lower().endswith('.xrefine.json')
+            or _is_project_path(path)
         )
 
     def handle_drop(self, paths, x_root=None, y_root=None):
@@ -975,7 +1034,7 @@ class XRefineView(ttk.Frame):
         return ok
 
     def on_file_drag(self, active, x_root=None, y_root=None):
-        prompt = T('松开导入衍射谱、CIF、仪器参数或 XRefine 项目') if active else None
+        prompt = T('松开导入衍射谱、CIF、仪器参数或 Rietveld 项目') if active else None
         self.drop.set_drag_active(active, prompt=T('松开导入文件') if active else None)
         return prompt
 
@@ -1204,6 +1263,24 @@ class XRefineView(ttk.Frame):
                 value += f" ({_display(metrics['chi2'], digits=2)})"
             variable.set(value)
 
+        summarize = getattr(core, 'summarize_fit_quality', None)
+        badge = getattr(self, 'quality_badge', None)
+        if badge is not None and badge.winfo_exists():
+            if callable(summarize) and self.result is not None:
+                q = summarize(self.project, self.result)
+                tone = {'excellent': 'BadgeOk', 'good': 'BadgeOk', 'fair': 'BadgeWarn',
+                        'poor': 'BadgeErr'}.get(q.get('level'), 'BadgeInfo')
+                badge.configure(style=f'{tone}.TFrame')
+                self.quality_title.configure(style=f'{tone}.TLabel')
+                self.quality_advice.configure(style=f'{tone}Sub.TLabel')
+                self.quality_title_var.set(T(q['summary_key']))
+                advice = T(q['advice_key']) if q.get('advice_key') else ''
+                self.quality_advice_var.set(advice)
+                if not badge.winfo_ismapped():
+                    badge.pack(fill='x', pady=(self.theme.d(6), 0))
+            elif badge.winfo_ismapped():
+                badge.pack_forget()
+
         self.history_tree.delete(*self.history_tree.get_children())
         gate = {'accepted': T('采纳'), 'rejected': T('未采纳'), 'skipped': T('已跳过')}
         history = self.project['history']
@@ -1260,7 +1337,6 @@ class XRefineView(ttk.Frame):
             widget.state(['disabled' if fitting else '!disabled'])
         for widget in self._phase_controls:
             widget.state(['!disabled' if phase and not fitting else 'disabled'])
-        self.save_button.state(['!disabled' if not fitting and (self._has_data() or self.project_path) else 'disabled'])
         self.crystal_choice.state(['!disabled' if self.project['phases'] else 'disabled'])
 
     def toggle_fit(self):
@@ -1284,7 +1360,7 @@ class XRefineView(ttk.Frame):
         self._sync_actions()
         self.fit_status.set(T('正在精修…'))
         self.progress.configure(value=0)
-        if self.app.current == 'xrefine':
+        if self.app.current == 'rietveld':
             self.app.status(T('正在精修…'), 'busy', timeout=None)
 
         def work(token, project, pattern):
@@ -1293,10 +1369,12 @@ class XRefineView(ttk.Frame):
         def progress(value, message):
             if not stop.is_set():
                 self.progress.configure(value=value)
-                stage, _, title = message.partition(' ')
+                head, sep, tail = message.partition(' · ')
+                stage, _, title = head.partition(' ')
                 if title:
                     label = T('联合') if stage == 'Joint' else stage
-                    self.fit_status.set(f'{label} · {T(STAGE_TITLES.get(stage, title))}')
+                    suffix = f' · {tail}' if sep and tail else ''
+                    self.fit_status.set(f'{label} · {T(STAGE_TITLES.get(stage, title))}{suffix}')
                 else:
                     self.fit_status.set(T('正在精修…'))
 
@@ -1306,7 +1384,7 @@ class XRefineView(ttk.Frame):
             self._commit(project, self.pattern, result=result)
             if stop.is_set():
                 self.fit_status.set(T('精修已停止，已保留通过门禁的结果。'))
-            if self.app.current == 'xrefine':
+            if self.app.current == 'rietveld':
                 text = self.fit_status.get() if stop.is_set() else T('精修已结束。')
                 self.app.status(text, 'ok')
 
@@ -1314,7 +1392,7 @@ class XRefineView(ttk.Frame):
             self._fit_stop = None
             self._sync_actions()
             self._refresh_diagnostics()
-            if self.app.current == 'xrefine':
+            if self.app.current == 'rietveld':
                 self.app.status(T('精修失败'), 'error')
             self._error(T('精修失败'), error)
 
@@ -1395,11 +1473,11 @@ class XRefineView(ttk.Frame):
         try:
             self._make_figure(self.figure)
         except Exception as error:
-            if self.app.current == 'xrefine':
+            if self.app.current == 'rietveld':
                 self.app.status(T('预览未更新：{error}').format(error=error), 'error')
             return
         self.empty.place_forget()
-        self.toolbar.pack(fill='x', padx=self.theme.d(12), pady=self.theme.pad(0, 8))
+        self.toolbar.pack(fill='x', padx=self.theme.d(12), pady=self.theme.pad(0, 6))
         self.toolbar.reset_history()
         self._fit_plot()
 
@@ -1675,9 +1753,9 @@ class XRefineView(ttk.Frame):
 
     def paint(self):
         colors, fonts = self.theme.c, self.theme.fonts
-        self.theme.style.configure('XRefineMetric.TLabel', background=colors['subtle'], font=fonts['h1'])
-        self.theme.style.configure('XRefineWarning.TLabel', foreground=colors['warning'], font=fonts['small'])
-        self.theme.style.configure('XRefinePreview.TCheckbutton', background=colors['canvas'])
+        self.theme.style.configure('RietveldMetric.TLabel', background=colors['subtle'], font=fonts['mono_metric'])
+        self.theme.style.configure('RietveldWarning.TLabel', foreground=colors['warning'], font=fonts['small'])
+        self.theme.style.configure('RietveldPreview.TCheckbutton', background=colors['canvas'])
         self.crystal_canvas.configure(background=colors['surface'])
         for tree, columns, horizontal in self._trees:
             if tree.winfo_exists():

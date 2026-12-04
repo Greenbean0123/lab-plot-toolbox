@@ -1,36 +1,36 @@
-## Lab Plot Toolbox 0.1.9
+## Lab Plot Toolbox 0.1.10
 
-**New fifth tool — XRefine (native multi-phase Rietveld & Le Bail refinement, quantitative phase analysis, and 3D crystal structure viewer) — plus faster previews, 300-DPI clipboard copy, and reliability hardening across all five tools.**
+**Minimalist UI & UX refresh across all five tools, plus full rename of the powder refinement workbench to `Rietveld` (with seamless legacy `.xrefine.json` compatibility).**
 
-Stacked XRD patterns with phase identification, **XRefine** powder structure refinement & QPA, TEM scale bars and size distributions, UV-Vis spectra, and NMR spectra — one lightweight window (~58 MB, zero external crystallography runtime required).
+Stacked XRD patterns with phase identification, **Rietveld** powder structure refinement & QPA, TEM scale bars and size distributions, UV-Vis spectra, and NMR spectra — one lightweight desktop window with English / Chinese interface and light / dark themes.
 
 ### Downloads
 
 | System | File |
 |---|---|
-| Windows 10 / 11 (64-bit) | `LabPlotToolbox-0.1.9-Windows-x64.exe` (single file) or `…-Windows-x64.zip` (folder, starts faster) |
-| macOS 11+ on Apple silicon (M1–M4) | `LabPlotToolbox-0.1.9-macOS-arm64.dmg` |
-| macOS 11+ on Intel | `LabPlotToolbox-0.1.9-macOS-x86_64.dmg` |
+| Windows 10 / 11 (64-bit) | `LabPlotToolbox-0.1.10-Windows-x64.exe` (single file) or `…-Windows-x64.zip` (folder, starts faster) |
+| macOS 11+ on Apple silicon (M1–M4) | `LabPlotToolbox-0.1.10-macOS-arm64.dmg` |
+| macOS 11+ on Intel | `LabPlotToolbox-0.1.10-macOS-x86_64.dmg` |
 
-Every package was started once on its build machine and passed an automatic self-test of all five tools.
+Every package is started once on its build machine and passes an automatic self-test of all five tools.
 
 **macOS:** the app is not notarized by Apple. On first launch, right-click the app → **Open** → **Open**
 (or System Settings → Privacy & Security → **Open Anyway**).
 
 **Windows:** SmartScreen may warn about an unknown publisher; choose **More info** → **Run anyway**.
 
-Installed 0.1.8 apps offer this version at startup (Settings → Updates).
+Installed `0.1.9` (and earlier) apps offer this update automatically at startup (or via **Settings → Check for updates**).
 
-### New tool: XRefine (Powder XRD Refinement, QPA & 3D Crystal Viewer)
+### Minimalist UI & UX Refresh
 
-- **Staged adaptive Rietveld & Le Bail refinement (`S0 → S5`)**: variable-projection Chebyshev (`0–24` order) or Whittaker background + active-set non-negative scale factors, zero/sample displacement, symmetry-constrained unit cells across all seven crystal systems, Thompson–Cox–Hastings Pseudo-Voigt peak profiles with 8-node Finger–Cox–Jephcoat low-angle axial divergence (`SH/L`) and coarse-bin quadrature, March–Dollase preferred orientation, Wyckoff-stabilizer-subspace atomic coordinates, and `Uiso` thermal parameters with physical acceptance gates and cooperative `Stop`
-- **Quantitative Phase Analysis (`wt% ± σ`)**: Hill & Howard weight fractions and full coupled Jacobian covariance uncertainties, automatic rank-deficiency detection, and coherent domain size / microstrain estimates
-- **Broad crystallography format support**: 2-, 3- and 5-column powder patterns (`.csv`, `.xy`, `.xye`, `.dat`, `.txt`, `.asc`), classic GSAS `.XRA` (`BANK/CONST/STD`) and `.PRM` files, GSAS-II `.instprm` (`PXC`, `Z`, `Azimuth`), multi-block `.cif` files, ionic scattering factors (`Fe3+`, `Ca2+`, `O2-`) with Cromer–Liberman anomalous dispersion, and anisotropic `Uij → Ueq` conversion
-- **Interactive 3D crystal structure viewer**: smooth mouse-drag rotation and scroll zoom (fast interactive pass + 2× supersampled still/export rendering), exact direct-lattice `[100] / [010] / [001] / [111]` viewing alignment for triclinic/monoclinic/hexagonal cells, pie-sector rendering for disordered co-occupied sites, `1×1×1` / `2×2×2` supercells, and a symmetry-unique coordination bond-length table
-- **One-click XRD → XRefine workflow**: send the selected sample pattern and visible `.cif` cards directly from XRD to XRefine with automatic Cu / Mo / Co Kα₁/Kα₂ doublet preservation, and export publication 3-panel Rietveld figures (`PNG/PDF/SVG/TIFF`), refined `.cif` structures, and reproducible CSV bundles
+- **Soft-elevated cards & decluttered tables**: subtle ambient elevation on white cards, borderless embedded lists with crisp 1 px heading hairlines, 1 px split dividers, soft gallery shadows behind plot previews, sleek rounded vertical & horizontal scrollbars, and adaptive low-glare curve color chips in dark mode
+- **Compact monochrome sidebar**: single-line tool rows (~50 px narrower for wider plots), custom 1.5 px monochrome vector line icons, clean single active pill indicator, plus a bottom utility dock with **Settings**, **one-click light/dark theme toggle**, and a **keyboard shortcuts reference modal (`Ctrl+/` / `⌘/`)**
+- **Unified headers & micro-controls**: consistent single rightmost primary action button (automatically disabled when no data is loaded), secondary/overflow actions grouped cleanly into `Project ▾` / `More ▾` / `···` menus, centered floating capsule plot toolbars with quick **Copy**, Apple-style pill **Toggle switches** replacing `Yes/No` dropdowns in TEM, vector undo/redo/copy icons in NMR, and verbose card hints moved into hover `?` tooltips
+- **Cross-platform keyboard shortcuts & recent files**: `Ctrl+1–5` / `⌘1–5` quick tool switching across Windows, macOS and Linux, and atomic **Open recent** menus in both **Rietveld** and **NMR**
+- **Compact Settings window**: streamlined from 5 tall cards into 3 compact grouped row cards with instant-apply behavior
 
-### Performance, clipboard & reliability improvements across all tools
+### Rename: XRefine → Rietveld (with full backward compatibility)
 
-- **One-shortcut 300-DPI Copy Image (`Ctrl+Shift+C` / `⇧⌘C`)** across XRD, XRefine, TEM, UV-Vis and NMR
-- **Faster interactive previews**: lazy `pdfplumber` import for faster cold start, Tk font metric caching, viewport-cropped TEM RGBA preview rendering, min-max envelope decimation for dense XRD / UV-Vis / NMR curves, and cached multi-phase Rietveld Jacobians
-- **TEM & data safety**: *Apply Current Style to All* batch synchronization, proper handling of 16-bit / float / `MINISWHITE` / palette TIFF micrographs, lossless multi-round `EN ↔ 中文` language switching across unvisited background tools, and atomic file exports
+- Renamed package, module, sidebar tool, demo dataset, default project extension (`.rietveld.json`), and exported CSV/CIF/manifest prefix (`rietveld_*`) from `XRefine` to **`Rietveld`**
+- **Full legacy compatibility**: seamlessly opens existing `.xrefine.json` project files via dialog or drag-and-drop (including automatic remapping of old bundled `demo-data/xrefine/` paths), migrates saved `tool: "xrefine"` preferences, and accepts the legacy `xrefine` CLI argument
+- **Refinement UX & visual polish**: rounded KPI metric tiles (`Rwp`, `Rp`, `Rexp`, `GoF / χ²`) with tabular monospace numerals, semantic **fit quality diagnostic banner** with actionable suggestions (`summarize_fit_quality`), refined 3-panel Rietveld plot framing, and background-stroked 3D crystal atom labels with soft depth attenuation

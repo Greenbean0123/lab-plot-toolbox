@@ -35,10 +35,11 @@ class UVVisView(ttk.Frame):
         self.vars = {}
         self.field_widgets = {}
         self._pending = None
-        layout = ToolLayout(self, self.theme, T('UV-Vis 吸收光谱'), T('导入多条光谱，统一归一化后叠加比较；导出图片或处理后的数据'))
-        layout.action(T('导出数据…'), self.export_data)
-        layout.action(T('导出图片…'), self.export_figure, accent=True)
-        layout.action(T('复制图片'), self.copy_image)
+        layout = ToolLayout(self, self.theme, T('UV-Vis 吸收光谱'), T('多条光谱归一化叠加与出版级导出'))
+        self.export_image_btn = layout.action(T('导出图片'), self.export_figure, accent=True)
+        self.export_data_btn = layout.action(T('导出数据'), self.export_data)
+        self.export_image_btn.state(['disabled'])
+        self.export_data_btn.state(['disabled'])
         self.layout = layout
         pages = self.pages = Segmented(layout.controls, self.theme)
         pages.pack(fill='both', expand=True)
@@ -58,8 +59,16 @@ class UVVisView(ttk.Frame):
         return v
 
     def build_data(self, page):
-        body = section(page, T('光谱文件'), first=True)
-        button_row(body, [(T('添加光谱…'), self.add_files), (T('移除'), self.remove)])
+        d = self.theme.d
+        body = section(page, T('光谱文件'), first=True,
+                       tip=T('点击「显示」「导出」两列切换开关；双击名称可重命名；左侧色块就是曲线颜色。'))
+        add_row = ttk.Frame(body)
+        add_row.pack(fill='x', pady=(0, d(6)))
+        ttk.Button(add_row, text=T('添加光谱'), width=0, style='SoftAccent.TButton',
+                   command=self.add_files).grid(row=0, column=0, sticky='ew', padx=(0, d(6)))
+        ttk.Button(add_row, text=T('移除'), width=0,
+                   command=self.remove).grid(row=0, column=1, sticky='ew')
+        add_row.columnconfigure((0, 1), weight=1, uniform='uv_add')
         frame = ttk.Frame(body)
         frame.pack(fill='x')
         self.tree = ttk.Treeview(frame, columns=('show', 'export', 'name'), show=('tree', 'headings'), height=7, selectmode='browse')
@@ -76,9 +85,9 @@ class UVVisView(ttk.Frame):
         enable_tree_reorder(self.tree, self._on_reorder, skip_columns=('#1', '#2'),
                             on_delete=self.remove, on_move_key=self.move)
         button_row(body, [(T('上移'), lambda: self.move(-1)), (T('下移'), lambda: self.move(1)),
-                          (T('重命名'), self.rename), (T('曲线颜色…'), self.pick_color)], pady=(8, 0))
-        hint(body, T('点击「显示」「导出」两列切换开关；双击名称可重命名；左侧色块就是曲线颜色。'))
-        body = section(page, T('归一化'))
+                          (T('重命名'), self.rename), (T('颜色'), self.pick_color)], pady=(8, 0))
+        body = section(page, T('归一化'),
+                       tip=T('每条曲线各自除以自己的最大值。区间模式只用区间内的最大值，但整条曲线都会被缩放。'))
         form = Form(body, self.theme, label_width=8)
         self.mode = self.var('mode', MODES[0])
         form.choice(T('方式'), self.mode, MODE_TEXT)
@@ -86,7 +95,6 @@ class UVVisView(ttk.Frame):
         self.field_widgets['norm_low'], self.field_widgets['norm_high'] = self.range_row.entries
         self.mode.trace_add('write', lambda *_: self.sync_range())
         self.sync_range()
-        hint(body, T('每条曲线各自除以自己的最大值。区间模式只用区间内的最大值，但整条曲线都会被缩放。'))
 
     def sync_range(self):
         state = '!disabled' if self.mode.get() == MODES[1] else 'disabled'
@@ -109,15 +117,15 @@ class UVVisView(ttk.Frame):
         hint(body, T('坐标范围留空 = 自动。') + '  ' + T('留空 = 自动（按归一化模式切换）'))
         self.legend = tk.BooleanVar(self, value=True)
         self.grid_lines = tk.BooleanVar(self, value=True)
-        form = Form(section(page, T('显示')), self.theme)
-        form.check(T('图例'), self.legend, self.schedule)
-        form.check(T('网格线'), self.grid_lines, self.schedule)
-        body = section(page, T('导出尺寸'))
+        form = Form(section(page, T('显示')), self.theme, label_width=10)
+        form.switch(T('图例'), self.legend, self.schedule)
+        form.switch(T('网格线'), self.grid_lines, self.schedule)
+        body = section(page, T('导出尺寸'),
+                       tip=T('预览按导出比例缩放显示；尺寸 1–40 英寸，DPI 72–1200。'))
         form = Form(body, self.theme, label_width=10)
         sp = form.pair(T('宽 × 高 (英寸)'), self.var('width', '9'), self.var('height', '5.5'), '×')
         self.field_widgets['width'], self.field_widgets['height'] = sp.entries
         self.field_widgets['dpi'] = form.entry(T('分辨率 (DPI)'), self.var('dpi', '300'))
-        hint(body, T('预览按导出比例缩放显示；尺寸 1–40 英寸，DPI 72–1200。'))
 
     def build_preview(self, parent):
         top = ttk.Frame(parent, style='Preview.TFrame', padding=self.theme.pad(16, 10, 16, 0))
@@ -130,11 +138,11 @@ class UVVisView(ttk.Frame):
         self.stage = ttk.Frame(parent, style='Preview.TFrame')
         self.stage.pack(fill='both', expand=True, padx=self.theme.px(16), pady=self.theme.px(12))
         self.canvas = figure_canvas(self.figure, self.stage)
-        self.toolbar = PlotToolbar(parent, self.theme, self.canvas)
+        self.toolbar = PlotToolbar(parent, self.theme, self.canvas, on_copy=self.copy_image)
         self.empty = EmptyState(
-            self.stage, self.theme, T('点击「添加光谱…」导入 CSV / TXT 光谱文件'),
-            actions=[(T('添加光谱…'), self.add_files, True)],
-            icon=getattr(self.app, '_icon_sources', {}).get('uvvis'))
+            self.stage, self.theme, T('导入 CSV / TXT 光谱文件开始预览'),
+            actions=[(T('添加光谱'), self.add_files, True)],
+            icon='uvvis')
         self._fit_job = None
         self.stage.bind('<Configure>', self.schedule_fit)
 
@@ -376,9 +384,13 @@ class UVVisView(ttk.Frame):
                 messagebox.showerror(T('无法绘图'), str(exc))
             return None
         self.toolbar.reset_history()
-        if self.spectra:
+        has_data = bool(self.spectra)
+        for btn in (getattr(self, 'export_image_btn', None), getattr(self, 'export_data_btn', None)):
+            if btn is not None and btn.winfo_exists():
+                btn.state(['!disabled'] if has_data else ['disabled'])
+        if has_data:
             if not self.toolbar.winfo_ismapped():
-                self.toolbar.pack(side='bottom', fill='x', padx=self.theme.px(14), pady=self.theme.pad(0, 10), before=self.stage)
+                self.toolbar.pack(side='bottom', fill='x', padx=self.theme.px(14), pady=self.theme.pad(0, 6), before=self.stage)
             self.empty.place_forget()
             self.fit_preview()
             self.canvas.draw_idle()

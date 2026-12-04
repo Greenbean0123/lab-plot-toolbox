@@ -103,7 +103,7 @@ jobs:
                   path.mkdir()
                   env[key] = str(path)
               for suite in ('test_i18n', 'test_backend_opt', 'test_backend_audit_fixes', 'test_frontend_audit_fixes',
-                            'test_phase', 'test_xrefine', 'test_xrefine_gui', 'test_updates', 'test_gui', 'test_nmr'):
+                            'test_phase', 'test_rietveld', 'test_rietveld_gui', 'test_updates', 'test_gui', 'test_nmr'):
                   args = ['-m', 'unittest', 'tests.test_backend_opt', '-v'] if suite == 'test_backend_opt' else [f'tests/{suite}.py']
                   subprocess.run([sys.executable, *args], env=env, check=True)
           PY

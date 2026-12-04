@@ -1,7 +1,7 @@
 # Lab Plot Toolbox
 
 Lab Plot Toolbox is a Windows and macOS desktop app for TEM scale bars and particle-size distributions, stacked XRD
-patterns with phase identification, UV-Vis spectra, Bruker NMR referencing and integration, and XRefine powder refinement.
+patterns with phase identification, UV-Vis spectra, Bruker NMR referencing and integration, and Rietveld powder refinement.
 It has an English and Chinese interface and light and dark themes.
 
 Lab Plot Toolbox combines three earlier standalone programs —
@@ -40,10 +40,10 @@ Existing XRD Plotter installations on Windows and macOS are offered Lab Plot Too
 | **TEM** | Read and recalibrate the original scale bar automatically; draggable new scale bar; zoomed inset; diameter histogram with Gaussian fit, optionally overlaid on the image; batch export; project files |
 | **UV-Vis** | Import multiple spectra; three normalization modes; export figures and data |
 | **NMR** | Scan a folder of Bruker experiments (1H, 13C, DEPT, 77Se …); automatic solvent referencing and DEPT phase check; stacked traces with broken axes, colour windows and letter labels; drag labels and traces in the preview; automatic peak picking and integration ranges with multiplicity, relative integrals (nuclei or mmol against an internal standard) and CSV export; overlap warnings; settings saved as JSON |
-| **XRefine** | Refine several CIF phases against a measured powder pattern with staged Rietveld or Le Bail fits, quantify Rietveld phase fractions with uncertainties, inspect a periodic 3D ball-and-stick structure, and export fit data and refined CIFs |
+| **Rietveld** | Refine several CIF phases against a measured powder pattern with staged Rietveld or Le Bail fits, quantify Rietveld phase fractions with uncertainties, inspect a periodic 3D ball-and-stick structure, and export fit data and refined CIFs (`.rietveld.json`, also reads legacy `.xrefine.json`) |
 
 `tests/test_equivalence.py` compares the existing plotting tools with the original programs pixel by pixel.
-XRefine uses the toolbox's existing Gemmi, NumPy, Matplotlib and Pillow dependencies. The bundled PbSO₄ example
+The Rietveld workbench uses the toolbox's existing Gemmi, NumPy, Matplotlib and Pillow dependencies. The bundled PbSO₄ example
 includes a measured pattern, a CIF and a GSAS instrument file.
 
 ## Run from source
@@ -54,10 +54,10 @@ On Windows, double-click **`启动.bat`**; on macOS, double-click **`启动.comm
 python -m venv .venv
 # Windows:
 .venv\Scripts\python -m pip install -r requirements.txt
-.venv\Scripts\python main.py          # optionally pass xrd | tem | uvvis | nmr | xrefine
+.venv\Scripts\python main.py          # optionally pass xrd | rietveld | tem | uvvis | nmr
 # macOS / Linux:
 .venv/bin/python -m pip install -r requirements.txt
-.venv/bin/python main.py              # optionally pass xrd | tem | uvvis | nmr | xrefine
+.venv/bin/python main.py              # optionally pass xrd | rietveld | tem | uvvis | nmr
 ```
 
 Requires Python 3.9+ with Tkinter. Runtime dependencies are about 150 MB; SciPy is not needed.
@@ -78,7 +78,7 @@ macOS (Intel). Pushing a `v*` tag that matches the version in `labstudio/paths.p
 ```sh
 python tests/test_gui.py          # interface actions and exports
 python tests/test_phase.py        # phase matching and Scherrer size
-python tests/test_xrefine.py      # measured PbSO4 refinement, QPA, CIF and crystal rendering
+python tests/test_rietveld.py     # measured PbSO4 refinement, QPA, CIF and crystal rendering
 python tests/test_nmr.py          # NMR reader, referencing and preview interactions
 python tests/test_i18n.py         # every interface string has an English translation
 python tests/test_updates.py      # signed updates, install and rollback
@@ -89,10 +89,10 @@ python tests/test_equivalence.py  # compare with the original programs (needs th
 
 ## Language and settings
 
-English by default. The gear in the bottom-right corner (or `Ctrl+,` / `⌘,`) opens Settings: theme, interface size, language
+English by default. The sidebar footer provides a one-click light/dark theme switch, keyboard shortcuts (`Ctrl+/` / `⌘/`), and Settings (`Ctrl+,` / `⌘,`): theme, interface size, language
 and updates. Preferences are stored in `%LOCALAPPDATA%\LabPlotStudio` (macOS: `~/Library/Application Support/LabPlotStudio`),
 never in the program folder.
 
-Shortcuts: `Ctrl+O` / `⌘O` open · `Ctrl+S` / `⌘S` export · `F5` / `⌘R` refresh preview · `Ctrl+Z` / `⌘Z` undo · in the TEM preview, scroll/trackpad to zoom and secondary-drag to pan · drag files or folders directly into the window (or onto the macOS Dock icon) to load them.
+Shortcuts: `Ctrl+O` / `⌘O` open · `Ctrl+S` / `⌘S` export · `Ctrl+Shift+C` / `⇧⌘C` copy image · `F5` / `⌘R` refresh preview · `Ctrl+Z` / `⌘Z` undo · `Ctrl+1–5` / `⌘1–5` switch tools · `Ctrl+/` / `⌘/` shortcut reference · in the TEM preview, scroll/trackpad to zoom and secondary-drag to pan · drag files or folders directly into the window (or onto the macOS Dock icon) to load them.
 
 MIT License.

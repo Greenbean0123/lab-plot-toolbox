@@ -159,10 +159,12 @@ def main(out):
 
     # ---- language ----
     check('Default language is English', app.title().startswith('Lab Plot Toolbox') and tem.pages.titles[0] == 'Calibrate')
-    check('English interface text', app.nav_buttons['tem'].cget('text').strip().endswith('Scale bar · Size'))
+    check('English interface text', app.nav_buttons['tem'].cget('text').strip() == 'TEM'
+          and app.settings_button.cget('text').strip() == 'Settings')
     app.change_language('zh')
     pump(app, 30)
-    check('Switch to Chinese rebuilds the window', app.title().startswith('科研绘图工具箱') and '标尺' in app.nav_buttons['tem'].cget('text'))
+    check('Switch to Chinese rebuilds the window', app.title().startswith('科研绘图工具箱')
+          and app.settings_button.cget('text').strip() == '设置')
     tem_zh = app.views['tem']
     tem_zh.sample()
     pump(app)
@@ -195,10 +197,14 @@ def main(out):
     while time.time() < end:
         app.update()
     target = app.nav_buttons['uvvis']
-    bar = app.nav_indicator
-    centre = bar.winfo_y() + bar.winfo_height() / 2
-    check('Accent bar glides to the selected tool', bar.winfo_ismapped() and app._indicator_job is None and
-          abs(centre - (target.winfo_y() + target.winfo_height() / 2)) <= 2, f'{centre:.0f} px')
+    check('Active pill highlights the selected tool',
+          target.cget('style') == 'NavActive.TButton' and app.nav_buttons['xrd'].cget('style') == 'Nav.TButton')
+    app.theme_toggle_button.invoke()
+    pump(app, 5)
+    check('Sidebar quick theme toggle switches to dark', app.theme.mode == 'dark')
+    app.theme_toggle_button.invoke()
+    pump(app, 5)
+    check('Sidebar quick theme toggle switches back to light', app.theme.mode == 'light')
     app.toggle_sidebar()
     wait_until(app, lambda: app._sidebar_job is None)
     pump(app, 5)

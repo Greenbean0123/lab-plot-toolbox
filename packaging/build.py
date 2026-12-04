@@ -32,7 +32,7 @@ RELEASE = Path(os.environ.get('LABSTUDIO_RELEASE_DIR', ROOT / 'release'))  # ove
 WORK = ROOT / 'build' / 'pyinstaller'
 
 HIDDEN = ['labstudio.xrd.view', 'labstudio.tem.view', 'labstudio.uvvis.view', 'labstudio.nmr.view',  # loaded by name on first use
-          'labstudio.xrefine', 'labstudio.xrefine.core', 'labstudio.xrefine.structure3d', 'labstudio.xrefine.view',
+          'labstudio.rietveld', 'labstudio.rietveld.core', 'labstudio.rietveld.structure3d', 'labstudio.rietveld.view',
           'labstudio.update.manager', 'labstudio.update.installer', 'labstudio.update.cleanup',
           'labstudio.dnd', 'labstudio.async_tasks', 'labstudio.state_sync',
           'labstudio.settings', 'labstudio.selftest', 'PIL._tkinter_finder',

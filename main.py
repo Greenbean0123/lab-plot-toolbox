@@ -1,7 +1,7 @@
-"""Lab Plot Toolbox / 科研绘图工具箱: XRD, XRefine, TEM, UV-Vis and NMR in one window.
+"""Lab Plot Toolbox / 科研绘图工具箱: XRD, Rietveld, TEM, UV-Vis and NMR in one window.
 
 Run:  python main.py              (opens the last used tool)
-      python main.py xrefine      (xrd | xrefine | tem | uvvis | nmr)
+      python main.py rietveld     (xrd | rietveld | tem | uvvis | nmr)
       python main.py --self-test report.json   (unattended check of a packaged build)
 """
 import sys

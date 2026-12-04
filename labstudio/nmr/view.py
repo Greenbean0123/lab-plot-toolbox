@@ -17,7 +17,7 @@ from matplotlib.patches import Rectangle
 from matplotlib.transforms import ScaledTranslation
 
 from . import core
-from ..widgets import (ToolLayout, Segmented, Form, PreviewSwitch, EmptyState, section, hint, button_row,
+from ..widgets import (ToolLayout, Segmented, Form, PreviewSwitch, EmptyState, Tooltip, section, hint, button_row,
                        ask_string, figure_canvas, fit_figure, mark_valid, enable_tree_reorder,
                        copy_plot_image, write_csv_atomic)
 from ..i18n import EN, T, T_short
@@ -184,11 +184,10 @@ class NMRView(ttk.Frame):
         self.mark_widgets, self.range_widgets, self.integ_widgets = {'a': {}, 'p': {}}, {}, {}
         self._trace_controls, self._mark_controls, self._range_controls, self._norm_peak_controls = [], {}, [], []
         layout = ToolLayout(self, self.theme, T('NMR 谱图'),
-                            T('读取 Bruker 数据并自动定标（1H、13C、DEPT、77Se 等）；在预览中拖动标签和谱线，导出出版级叠图'))
-        layout.action(T('打开配置…'), self.load_doc)
-        layout.action(T('保存配置…'), self.save_doc)
-        layout.action(T('导出图片…'), self.export_figure, accent=True)
-        layout.action(T('复制图片'), self.copy_image)
+                            T('Bruker 数据自动定标、交互标注与出版级叠图'))
+        self.export_image_btn = layout.action(T('导出图片'), self.export_figure, accent=True)
+        layout.menu_action(T('项目 ▾'), self._project_menu_items)
+        self.export_image_btn.state(['disabled'])
         self.layout = layout
         pages = self.pages = Segmented(layout.controls, self.theme)
         pages.pack(fill='both', expand=True)
@@ -1443,11 +1442,13 @@ class NMRView(ttk.Frame):
         self.switch.pack(side='left')
         self.switch.set('move')
         undo_bar = ttk.Frame(top, style='Preview.TFrame')
-        undo_bar.pack(side='left', padx=(self.theme.d(4), 0))
-        for sym, cmd in (('↶', self.undo), ('↷', self.redo)):
-            b = ttk.Button(undo_bar, text=sym, width=0, style='PreviewTool.TButton', command=cmd)
-            b.configure(padding=(self.theme.px(6), self.theme.px(4)))
-            b.pack(side='left')
+        undo_bar.pack(side='left', padx=(self.theme.d(8), 0))
+        for icon_name, tip_text, cmd in (('undo', T('撤销'), self.undo), ('redo', T('重做'), self.redo),
+                                         ('copy', T('复制图片'), self.copy_image)):
+            b = ttk.Button(undo_bar, width=0, image=self.theme.icon(icon_name), style='PreviewTool.TButton', command=cmd)
+            b.configure(padding=(self.theme.px(6), self.theme.px(5)))
+            b.pack(side='left', padx=(0, self.theme.d(2)))
+            Tooltip(b, tip_text, side='top')
         info_row = ttk.Frame(parent, style='Preview.TFrame', padding=self.theme.pad(16, 6, 16, 0))
         self.preview_info_row = info_row
         self.mode_hint = tk.StringVar(self, value=T(MODE_HINTS['move']))
@@ -1465,7 +1466,7 @@ class NMRView(ttk.Frame):
         self.empty = EmptyState(
             self.stage, self.theme, T('选择数据文件夹并扫描，然后双击实验加入图中'),
             actions=[(T('浏览…'), self.browse, True), (T('打开配置…'), self.load_doc, False)],
-            icon=getattr(self.app, '_icon_sources', {}).get('nmr'))
+            icon='nmr')
         self.stage.bind('<Configure>', self.schedule_fit)
         for name, handler in (('button_press_event', self.on_press), ('motion_notify_event', self.on_motion),
                               ('button_release_event', self.on_release), ('scroll_event', self.on_scroll)):
@@ -1529,7 +1530,11 @@ class NMRView(ttk.Frame):
 
     def update_plot(self, quiet=False):
         self._pending = None
-        if not self.doc['traces']:
+        has_traces = bool(self.doc['traces'])
+        export_btn = getattr(self, 'export_image_btn', None)
+        if export_btn is not None and export_btn.winfo_exists():
+            export_btn.state(['!disabled'] if has_traces else ['disabled'])
+        if not has_traces:
             self.meta = None
             self.preview_top.pack_forget()
             self.preview_info_row.pack_forget()
@@ -1843,6 +1848,26 @@ class NMRView(ttk.Frame):
         self.app.status(T('{name} 平移 {delta} ppm').format(name=tr['label'], delta=f'{delta:+.3f}'), 'ok')
 
     # ================================================================== files
+    def _project_menu_items(self):
+        prefs = getattr(self.app, 'prefs', None)
+        recent_fn = getattr(prefs, 'recent', None)
+        recents = recent_fn('nmr_projects') if callable(recent_fn) else []
+        recent_items = [(Path(p).name, lambda path=p: self._load_doc_path(path)) for p in recents]
+        if recent_items and callable(getattr(prefs, 'clear_recent', None)):
+            recent_items.extend([None, (T('清空最近记录'), lambda: prefs.clear_recent('nmr_projects'))])
+        return [
+            (T('打开配置…'), self.load_doc),
+            (T('保存配置…'), self.save_doc),
+            ('submenu', T('最近打开'), recent_items),
+            None,
+            (T('复制图片'), self.copy_image, bool(self.doc['traces'])),
+        ]
+
+    def _remember_doc(self, path):
+        remember = getattr(getattr(self.app, 'prefs', None), 'remember_recent', None)
+        if callable(remember):
+            remember('nmr_projects', path)
+
     def save_doc(self):
         path = filedialog.asksaveasfilename(title=T('保存配置'), defaultextension='.nmrfig.json',
                                             filetypes=[(T('NMR 图配置'), '*.json')])
@@ -1853,6 +1878,7 @@ class NMRView(ttk.Frame):
             except OSError as exc:
                 messagebox.showerror(T('保存失败'), str(exc))
                 return
+            self._remember_doc(path)
             self.app.status(T('已保存配置：{path}').format(path=path), 'ok')
 
     def load_doc(self):
@@ -1878,6 +1904,7 @@ class NMRView(ttk.Frame):
         self.history.append(previous)
         del self.history[:-100]
         self.future.clear()
+        self._remember_doc(path)
         self.app.status(T('已打开配置：{path}').format(path=path), 'ok')
 
     def export_figure(self, path=None, dpi=None, *, copy_image=False):
