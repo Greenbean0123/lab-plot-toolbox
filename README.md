@@ -1,7 +1,8 @@
 # Lab Plot Toolbox
 
 Lab Plot Toolbox is a Windows and macOS desktop app for TEM scale bars and particle-size distributions, stacked XRD
-patterns with phase identification, UV-Vis spectra, Bruker NMR referencing and integration, and Rietveld powder refinement.
+patterns with phase identification, UV-Vis spectra, Bruker NMR referencing and integration, Rietveld powder refinement,
+GC-MS chromatograms and mass spectra, and generic multi-column CSV plotting.
 It has an English and Chinese interface and light and dark themes.
 
 Lab Plot Toolbox combines three earlier standalone programs —
@@ -41,6 +42,8 @@ Existing XRD Plotter installations on Windows and macOS are offered Lab Plot Too
 | **UV-Vis** | Import multiple spectra; three normalization modes; export figures and data |
 | **NMR** | Scan a folder of Bruker experiments (1H, 13C, DEPT, 77Se …); automatic solvent referencing and DEPT phase check; stacked traces with broken axes, colour windows and letter labels; drag labels and traces in the preview; automatic peak picking and integration ranges with multiplicity, relative integrals (nuclei or mmol against an internal standard) and CSV export; overlap warnings; settings saved as JSON |
 | **Rietveld** | Refine several CIF phases against a measured powder pattern with staged Rietveld or Le Bail fits, quantify Rietveld phase fractions with uncertainties, inspect a periodic 3D ball-and-stick structure, and export fit data and refined CIFs (`.rietveld.json`, also reads legacy `.xrefine.json`) |
+| **GC-MS** | Import Agilent `.D` folders (`DATA.MS` + TIC CSV) or exported CSV chromatograms; stack, overlay, or pair traces in publication multi-panel grids (`a)`, `b)`…); one-click peak RT labels on/off, peak area integration, EIC extraction, bottom mass spectrum stick view, manual annotations, and PNG / PDF / SVG / CSV export |
+| **CSV** | Import any multi-column CSV / TSV / TXT file with automatic delimiter, header, and preamble detection; choose X/Y columns per series, line/scatter/stem/area styles, overlay/stack/grid layouts, normalization, SNIP baseline, smoothing, log/inverted axes, and export figures and processed CSV |
 
 `tests/test_equivalence.py` compares the existing plotting tools with the original programs pixel by pixel.
 The Rietveld workbench uses the toolbox's existing Gemmi, NumPy, Matplotlib and Pillow dependencies. The bundled PbSO₄ example
@@ -54,10 +57,10 @@ On Windows, double-click **`启动.bat`**; on macOS, double-click **`启动.comm
 python -m venv .venv
 # Windows:
 .venv\Scripts\python -m pip install -r requirements.txt
-.venv\Scripts\python main.py          # optionally pass xrd | rietveld | tem | uvvis | nmr
+.venv\Scripts\python main.py          # optionally pass xrd | rietveld | tem | uvvis | nmr | gcms | csvplot
 # macOS / Linux:
 .venv/bin/python -m pip install -r requirements.txt
-.venv/bin/python main.py              # optionally pass xrd | rietveld | tem | uvvis | nmr
+.venv/bin/python main.py              # optionally pass xrd | rietveld | tem | uvvis | nmr | gcms | csvplot
 ```
 
 Requires Python 3.9+ with Tkinter. Runtime dependencies are about 150 MB; SciPy is not needed.
@@ -93,6 +96,6 @@ English by default. The sidebar footer provides a one-click light/dark theme swi
 and updates. Preferences are stored in `%LOCALAPPDATA%\LabPlotStudio` (macOS: `~/Library/Application Support/LabPlotStudio`),
 never in the program folder.
 
-Shortcuts: `Ctrl+O` / `⌘O` open · `Ctrl+S` / `⌘S` export · `Ctrl+Shift+C` / `⇧⌘C` copy image · `F5` / `⌘R` refresh preview · `Ctrl+Z` / `⌘Z` undo · `Ctrl+1–5` / `⌘1–5` switch tools · `Ctrl+/` / `⌘/` shortcut reference · in the TEM preview, scroll/trackpad to zoom and secondary-drag to pan · drag files or folders directly into the window (or onto the macOS Dock icon) to load them.
+Shortcuts: `Ctrl+O` / `⌘O` open · `Ctrl+S` / `⌘S` export · `Ctrl+Shift+C` / `⇧⌘C` copy image · `F5` / `⌘R` refresh preview · `Ctrl+Z` / `⌘Z` undo · `Ctrl+1–7` / `⌘1–7` switch tools · `Ctrl+/` / `⌘/` shortcut reference · in the TEM preview, scroll/trackpad to zoom and secondary-drag to pan · drag files or folders directly into the window (or onto the macOS Dock icon) to load them.
 
 MIT License.

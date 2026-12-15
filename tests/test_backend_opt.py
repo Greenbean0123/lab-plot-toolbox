@@ -183,8 +183,9 @@ class DataTests(BackendCase):
         self.assertTrue(all(entry['CFBundleTypeRole'] == 'Viewer' and entry['LSHandlerRank'] == 'Alternate'
                             for entry in entries))
         self.assertEqual(entries[0]['CFBundleTypeExtensions'],
-                         ['csv', 'txt', 'dat', 'xy', 'xye', 'xra', 'asc', 'cif', 'instprm', 'prm', 'pdf', 'tif', 'tiff', 'json'])
-        self.assertIn('labstudio.rietveld.view', module['HIDDEN'])
+                         ['csv', 'tsv', 'txt', 'dat', 'xy', 'xye', 'xra', 'asc', 'cif', 'instprm', 'prm', 'pdf', 'tif', 'tiff', 'ms', 'json'])
+        for mod in ('labstudio.rietveld.view', 'labstudio.gcms.view', 'labstudio.csvplot.view'):
+            self.assertIn(mod, module['HIDDEN'])
         self.assertEqual(entries[1]['LSItemContentTypes'], ['public.data', 'public.content', 'public.folder'])
         self.assertEqual(self_tested, [(contents / 'MacOS' / 'XRD Plotter', 'xrd-compat')])
 

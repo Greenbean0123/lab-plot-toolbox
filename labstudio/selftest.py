@@ -1,6 +1,6 @@
 """Self-test for packaged builds: `Lab Plot Toolbox --self-test report.json`.
 
-Drives all five tools inside the frozen app, writes a JSON report and returns 0 on success.
+Drives all seven tools inside the frozen app, writes a JSON report and returns 0 on success.
 Used on the build machines (Windows and macOS) so every published package has been exercised once.
 """
 import json
@@ -144,6 +144,46 @@ def _run(report_path, work):
         for fmt in ('png', 'pdf', 'svg'):
             nmr.export_figure(str(work / f'nmr.{fmt}'), dpi=150)
             check(f'NMR export {fmt.upper()}', (work / f'nmr.{fmt}').stat().st_size > 1000)
+
+        # GC-MS: synthetic TIC chromatograms, peak RT toggle, grid layout, SVG & CSV export
+        app.show('gcms')
+        pump(0.6)
+        gcms = app.views['gcms']
+        rt = np.linspace(5.0, 15.0, 400)
+        gcms_paths = []
+        for tag, centre in (('Demo-RT', 7.6), ('Demo-130C', 8.3)):
+            p = work / f'{tag}.csv'
+            y = 100.0 + 4000.0 * np.exp(-((rt - centre) / 0.12) ** 2)
+            p.write_text('C:\\MSDCHEM\\DEMO.D\nStart of data points\n' +
+                         '\n'.join(f'{t:.5f},{v:.1f}' for t, v in zip(rt, y)), encoding='utf-8')
+            gcms_paths.append(str(p))
+        gcms.load_paths(gcms_paths)
+        pump()
+        gcms.show_peak_labels.set(True)
+        meta_on = gcms.update_plot()
+        gcms.show_peak_labels.set(False)
+        meta_off = gcms.update_plot()
+        check('GC-MS plot and peak RT toggle', meta_on and meta_off and meta_on['rendered_traces'] == 2)
+        gcms_fig = Figure(figsize=(8, 4.5), layout='constrained')
+        gcms.draw_on(gcms_fig, 'export')
+        gcms_fig.savefig(work / 'gcms.svg')
+        check('GC-MS export', (work / 'gcms.svg').stat().st_size > 1000)
+
+        # CSV: multi-column table, style rendering, SVG export
+        app.show('csvplot')
+        pump(0.6)
+        csv_view = app.views['csvplot']
+        csv_file = work / 'multi.csv'
+        csv_file.write_text('Time (s),Signal A,Signal B\n' +
+                            '\n'.join(f'{i},{i * 1.5:.2f},{i * i * 0.2:.2f}' for i in range(1, 25)), encoding='utf-8')
+        csv_view.load_paths([str(csv_file)])
+        pump()
+        csv_meta = csv_view.update_plot()
+        check('CSV multi-column plot', csv_meta and csv_meta['rendered_series'] == 2)
+        csv_fig = Figure(figsize=(7, 4.5), layout='constrained')
+        csv_view.draw_on(csv_fig, 'export')
+        csv_fig.savefig(work / 'csvplot.svg')
+        check('CSV export', (work / 'csvplot.svg').stat().st_size > 1000)
 
         # Refine the measured PbSO4 tutorial pattern and export its fit and crystal.
         from .rietveld import core as rietveld, structure3d

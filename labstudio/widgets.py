@@ -1193,6 +1193,7 @@ class ShortcutDialog(tk.Toplevel):
         card.pack(fill='both', expand=True)
         mac = sys.platform == 'darwin'
         mod = '⌘' if mac else 'Ctrl+'
+        from .app import TOOLS
         rows = [
             (f'{mod}O', T('打开文件或项目')),
             (f'{mod}S', T('保存项目或导出图片')),
@@ -1200,7 +1201,7 @@ class ShortcutDialog(tk.Toplevel):
             ('⌘R' if mac else 'F5', T('刷新预览')),
             (f'{mod}Z', T('撤销')),
             ('⇧⌘Z' if mac else 'Ctrl+Y', T('重做')),
-            (f'{mod}1 – 5', T('切换工具')),
+            (f'{mod}1 – {len(TOOLS)}', T('切换工具')),
             (f'{mod},', T('打开设置')),
             (f'{mod}/', T('显示此快捷键列表')),
         ]
@@ -1343,6 +1344,6 @@ class DropBanner(tk.Canvas):
         headline = self._prompt or T('松开鼠标即可导入文件')
         self.create_text(d(50), h * 0.36, anchor='w', text=headline, fill=c['accent'], font=f['bold'])
         self.create_text(d(50), h * 0.68, anchor='w',
-                         text=T('拖入图谱、卡片、TEM 图片、光谱或 Bruker 文件夹即可直接加载'),
+                         text=T('拖入图谱、卡片、TEM 图片、光谱、GC-MS (.D/CSV)、CSV 或 Bruker 文件夹即可直接加载'),
                          fill=c['muted'], font=f['small'], width=w - d(64))
 

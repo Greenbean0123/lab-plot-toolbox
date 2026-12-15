@@ -157,6 +157,62 @@ def main(out):
     project = json.loads((out / 'project.json').read_text(encoding='utf-8'))
     check('TEM: project saved in original format', project['version'] == 1 and len(project['images']) == 1)
 
+    # ---- GC-MS ----
+    app.show('gcms')
+    pump(app, 20)
+    gcms = app.views['gcms']
+    rt = np.linspace(5.0, 15.0, 300)
+    gcms_csvs = []
+    for name, centre in (('Demo-RT', 7.6), ('Demo-130C', 8.3)):
+        fp = out / f'{name}.csv'
+        sig = 80.0 + 3500.0 * np.exp(-((rt - centre) / 0.12) ** 2)
+        fp.write_text('C:\\MSDCHEM\\DEMO.D\nStart of data points\n' +
+                      '\n'.join(f'{t:.5f},{v:.1f}' for t, v in zip(rt, sig)), encoding='utf-8')
+        gcms_csvs.append(str(fp))
+    gcms.load_paths(gcms_csvs)
+    pump(app)
+    check('GC-MS: two chromatograms listed', len(gcms.tree.get_children()) == 2)
+    gcms.show_peak_labels.set(True)
+    meta_rt_on = gcms.update_plot()
+    rt_texts_on = [t.get_text() for ax in gcms.figure.axes for t in ax.texts]
+    gcms._set_show_rt(False)
+    meta_rt_off = gcms.update_plot()
+    rt_texts_off = [t.get_text() for ax in gcms.figure.axes for t in ax.texts]
+    check('GC-MS: peak RT toggle shows and hides peak labels',
+          meta_rt_on is not None and meta_rt_off is not None and len(rt_texts_on) > len(rt_texts_off),
+          f'on={len(rt_texts_on)} off={len(rt_texts_off)}')
+    gcms.layout_mode.set('grid')
+    gcms.update_plot()
+    check('GC-MS: grid layout draws two panels', len(gcms.figure.axes) == 2)
+    save_as['next'] = str(out / 'gcms.svg')
+    gcms.export_figure()
+    check('GC-MS: SVG figure exported', (out / 'gcms.svg').stat().st_size > 1000)
+    save_as['next'] = str(out / 'gcms_data.csv')
+    gcms.export_data()
+    check('GC-MS: processed CSV exported', (out / 'gcms_data.csv').stat().st_size > 100)
+    save_as['next'] = str(out / 'gcms_peaks.csv')
+    gcms.export_peaks()
+    check('GC-MS: peak table CSV exported', 'area_pct' in (out / 'gcms_peaks.csv').read_text(encoding='utf-8-sig'))
+
+    # ---- CSV ----
+    app.show('csvplot')
+    pump(app, 20)
+    csv_view = app.views['csvplot']
+    multi_csv = out / 'demo_multi.csv'
+    multi_csv.write_text('Time (s),Channel A,Channel B\n' +
+                         '\n'.join(f'{i},{i * 2.0:.2f},{i * i * 0.5:.2f}' for i in range(1, 20)), encoding='utf-8')
+    csv_view.load_paths([str(multi_csv)])
+    pump(app)
+    check('CSV: two series loaded from multi-column table', len(csv_view.tree.get_children()) == 2)
+    csv_view.plot_style.set('line_marker')
+    csv_view.update_plot()
+    save_as['next'] = str(out / 'csvplot.svg')
+    csv_view.export_figure()
+    check('CSV: SVG figure exported', (out / 'csvplot.svg').stat().st_size > 1000)
+    save_as['next'] = str(out / 'csvplot_out.csv')
+    csv_view.export_data()
+    check('CSV: processed CSV exported', (out / 'csvplot_out.csv').stat().st_size > 100)
+
     # ---- language ----
     check('Default language is English', app.title().startswith('Lab Plot Toolbox') and tem.pages.titles[0] == 'Calibrate')
     check('English interface text', app.nav_buttons['tem'].cget('text').strip() == 'TEM'
@@ -165,6 +221,15 @@ def main(out):
     pump(app, 30)
     check('Switch to Chinese rebuilds the window', app.title().startswith('科研绘图工具箱')
           and app.settings_button.cget('text').strip() == '设置')
+    csv_zh = app.views['csvplot']
+    check('CSV state survives language rebuild', len(csv_zh.series) == 2 and csv_zh.plot_style.get() == 'line_marker')
+    app.show('gcms')
+    pump(app, 15)
+    gcms_zh = app.views['gcms']
+    check('GC-MS state survives language rebuild', len(gcms_zh.traces) == 2 and not gcms_zh.show_peak_labels.get()
+          and gcms_zh.layout_mode.get() == 'grid')
+    app.show('tem')
+    pump(app, 15)
     tem_zh = app.views['tem']
     tem_zh.sample()
     pump(app)

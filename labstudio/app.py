@@ -56,6 +56,8 @@ TOOLS = [
     ('tem', 'TEM', '标尺 · 粒径分布', 'labstudio.tem.view', 'TEMView'),
     ('uvvis', 'UV-Vis', '吸收光谱 · 归一化', 'labstudio.uvvis.view', 'UVVisView'),
     ('nmr', 'NMR', '堆叠谱图 · 自动定标', 'labstudio.nmr.view', 'NMRView'),
+    ('gcms', 'GC-MS', '色谱对比 · 质谱查看', 'labstudio.gcms.view', 'GCMSView'),
+    ('csvplot', 'CSV', '通用表格 · 灵活绘图', 'labstudio.csvplot.view', 'CSVPlotView'),
 ]
 
 
@@ -591,6 +593,10 @@ class LabStudio(tk.Tk):
         target = None
         if exts and exts <= {'.tif', '.tiff'}:
             target = 'tem'
+        elif exts and exts <= {'.ms'}:
+            target = 'gcms'
+        elif has_dir and any(p.suffix.lower() == '.d' or any(p.glob('*.[dD]')) for p in paths if p.is_dir()):
+            target = 'gcms'
         elif exts and exts <= {'.cif', '.xy', '.pdf', '.asc'}:
             target = 'xrd'
         elif has_dir and any((p / 'acqus').is_file() or any(p.glob('*/acqus')) or any(p.glob('*/*/acqus')) for p in paths if p.is_dir()):

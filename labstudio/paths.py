@@ -9,11 +9,11 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 
 APP_NAME = '科研绘图工具箱'
-APP_VERSION = '0.1.10'
+APP_VERSION = '0.1.11'
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 ASSETS = Path(__file__).resolve().parent / 'assets'
 DEMO_DATA = PROJECT_DIR / 'demo-data'
-TOOL_ALIASES = {'xrefine': 'rietveld'}
+TOOL_ALIASES = {'xrefine': 'rietveld', 'gc-ms': 'gcms', 'csv': 'csvplot'}
 
 
 def canonical_tool(key):

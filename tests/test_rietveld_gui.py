@@ -207,7 +207,7 @@ class RietveldGuiTests(unittest.TestCase):
 
     def test_sidebar_xrd_transfer_and_drop_routing(self):
         app = self.app
-        self.assertEqual(list(app.nav_buttons), ['xrd', 'rietveld', 'tem', 'uvvis', 'nmr'])
+        self.assertEqual(list(app.nav_buttons), ['xrd', 'rietveld', 'tem', 'uvvis', 'nmr', 'gcms', 'csvplot'])
         self.assertTrue(all(button.cget('image') for button in app.nav_buttons.values()))
         original_size = app.geometry()
         width, height = app.minsize()

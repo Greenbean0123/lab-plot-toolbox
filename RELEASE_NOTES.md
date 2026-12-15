@@ -1,36 +1,40 @@
-## Lab Plot Toolbox 0.1.10
+## Lab Plot Toolbox 0.1.11
 
-**Minimalist UI & UX refresh across all five tools, plus full rename of the powder refinement workbench to `Rietveld` (with seamless legacy `.xrefine.json` compatibility).**
+**Added two new plotting tools: `GC-MS` (Agilent `.D` / `DATA.MS` & CSV chromatograms + mass spectra) and `CSV` (generic multi-column delimited data plotter).**
 
-Stacked XRD patterns with phase identification, **Rietveld** powder structure refinement & QPA, TEM scale bars and size distributions, UV-Vis spectra, and NMR spectra — one lightweight desktop window with English / Chinese interface and light / dark themes.
+Stacked XRD patterns with phase identification, **Rietveld** powder structure refinement & QPA, TEM scale bars and size distributions, UV-Vis spectra, Bruker NMR spectra, **GC-MS** chromatograms & mass spectra, and **CSV** general XY plotting — one lightweight desktop window with English / Chinese interface and light / dark themes.
 
 ### Downloads
 
 | System | File |
 |---|---|
-| Windows 10 / 11 (64-bit) | `LabPlotToolbox-0.1.10-Windows-x64.exe` (single file) or `…-Windows-x64.zip` (folder, starts faster) |
-| macOS 11+ on Apple silicon (M1–M4) | `LabPlotToolbox-0.1.10-macOS-arm64.dmg` |
-| macOS 11+ on Intel | `LabPlotToolbox-0.1.10-macOS-x86_64.dmg` |
+| Windows 10 / 11 (64-bit) | `LabPlotToolbox-0.1.11-Windows-x64.exe` (single file) or `…-Windows-x64.zip` (folder, starts faster) |
+| macOS 11+ on Apple silicon (M1–M4) | `LabPlotToolbox-0.1.11-macOS-arm64.dmg` |
+| macOS 11+ on Intel | `LabPlotToolbox-0.1.11-macOS-x86_64.dmg` |
 
-Every package is started once on its build machine and passes an automatic self-test of all five tools.
+Every package is started once on its build machine and passes an automatic self-test of all seven tools.
 
 **macOS:** the app is not notarized by Apple. On first launch, right-click the app → **Open** → **Open**
 (or System Settings → Privacy & Security → **Open Anyway**).
 
 **Windows:** SmartScreen may warn about an unknown publisher; choose **More info** → **Run anyway**.
 
-Installed `0.1.9` (and earlier) apps offer this update automatically at startup (or via **Settings → Check for updates**).
+Installed `0.1.10` (and earlier) apps offer this update automatically at startup (or via **Settings → Check for updates**).
 
-### Minimalist UI & UX Refresh
+### New: GC-MS Chromatograms & Mass Spectra (`Ctrl+6` / `⌘6`)
 
-- **Soft-elevated cards & decluttered tables**: subtle ambient elevation on white cards, borderless embedded lists with crisp 1 px heading hairlines, 1 px split dividers, soft gallery shadows behind plot previews, sleek rounded vertical & horizontal scrollbars, and adaptive low-glare curve color chips in dark mode
-- **Compact monochrome sidebar**: single-line tool rows (~50 px narrower for wider plots), custom 1.5 px monochrome vector line icons, clean single active pill indicator, plus a bottom utility dock with **Settings**, **one-click light/dark theme toggle**, and a **keyboard shortcuts reference modal (`Ctrl+/` / `⌘/`)**
-- **Unified headers & micro-controls**: consistent single rightmost primary action button (automatically disabled when no data is loaded), secondary/overflow actions grouped cleanly into `Project ▾` / `More ▾` / `···` menus, centered floating capsule plot toolbars with quick **Copy**, Apple-style pill **Toggle switches** replacing `Yes/No` dropdowns in TEM, vector undo/redo/copy icons in NMR, and verbose card hints moved into hover `?` tooltips
-- **Cross-platform keyboard shortcuts & recent files**: `Ctrl+1–5` / `⌘1–5` quick tool switching across Windows, macOS and Linux, and atomic **Open recent** menus in both **Rietveld** and **NMR**
-- **Compact Settings window**: streamlined from 5 tall cards into 3 compact grouped row cards with instant-apply behavior
+- **Native Agilent ChemStation `.D` & CSV support**: drag-and-drop or import `.D` folders (`DATA.MS` + TIC CSV with automatic `tic_front.csv`/`tic_back.csv` deduplication), batch directories, standalone `DATA.MS`, or exported TIC / EIC / MS CSV/TXT files (zero `scipy`/`pandas` dependencies)
+- **Publication multi-panel grids, stacked & overlay layouts**: automatic panel labels (`a)`, `b)`, `c)`…), column-major pairing for temperature/condition comparisons (`25°C` vs `130°C`), corner condition badges, open L-axes, outward major/minor ticks, and optional hidden Y tick labels
+- **One-click peak RT toggle (`Show peak RT` / `Hide peak RT`)**: toggle collision-avoidant peak retention-time labels on or off directly from the preview bar or Data tab, with configurable RT format, relative height threshold, manual formula annotations, and peak area table export
+- **EIC extraction & bottom mass spectrum panel**: switch or duplicate any `.D`/`DATA.MS` trace into an extracted ion chromatogram (`m/z ± tol`), and inspect the mass spectrum stick plot at any peak RT by clicking the chromatogram or peak table
+- **Processing & export**: SNIP / linear / minimum baseline subtraction, Savitzky-Golay smoothing, normalization, and publication PNG / PDF / SVG + processed CSV + peak-table CSV export
 
-### Rename: XRefine → Rietveld (with full backward compatibility)
+### New: Generic CSV Data Plotter (`Ctrl+7` / `⌘7`)
 
-- Renamed package, module, sidebar tool, demo dataset, default project extension (`.rietveld.json`), and exported CSV/CIF/manifest prefix (`rietveld_*`) from `XRefine` to **`Rietveld`**
-- **Full legacy compatibility**: seamlessly opens existing `.xrefine.json` project files via dialog or drag-and-drop (including automatic remapping of old bundled `demo-data/xrefine/` paths), migrates saved `tool: "xrefine"` preferences, and accepts the legacy `xrefine` CLI argument
-- **Refinement UX & visual polish**: rounded KPI metric tiles (`Rwp`, `Rp`, `Rexp`, `GoF / χ²`) with tabular monospace numerals, semantic **fit quality diagnostic banner** with actionable suggestions (`summarize_fit_quality`), refined 3-panel Rietveld plot framing, and background-stroked 3D crystal atom labels with soft depth attenuation
+- **Automatic delimited-table parser**: reads multi-column CSV, TSV, TXT, DAT, and XY files across UTF-8, GB18030, and UTF-16 encodings while skipping instrument preambles and comments
+- **Flexible column mapping & styles**: pick X and Y columns per series, add extra Y columns from the same file, choose **Line**, **Scatter**, **Line + markers**, **Stem / stick**, or **Area fill** (globally or per series), and switch between **Overlay**, **Stacked**, and **Grid** layouts
+- **Signal processing & axes**: baseline subtraction (SNIP / linear / min), smoothing, normalization (`max = 1`, `100%`, `min-max`, `z-score`, range), linear/log scales, inverted axes, and PNG / PDF / SVG / processed CSV export
+
+### Integration & Quality
+
+- Added monochrome vector sidebar icons for **GC-MS** and **CSV**, expanded `Ctrl+1–7` / `⌘1–7` shortcuts, smart drag-and-drop routing for `.D` folders and `.ms` files, full English/Chinese i18n coverage (1,027 strings), language-switch state preservation, and automated `--self-test` + CI test suites (`test_gcms.py`, `test_csvplot.py`)

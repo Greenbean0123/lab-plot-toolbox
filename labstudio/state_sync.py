@@ -9,12 +9,17 @@ _FIELDS = {
     'tem': ('files', 'settings', 'current', 'csv_path', 'view'),
     'uvvis': ('spectra', '_color_seq'),
     'nmr': ('doc', 'items', 'history', 'future', '_saved', 'mode', 'peak_list', 'selected_label'),
+    'gcms': ('traces', '_color_seq'),
+    'csvplot': ('tables', 'series', '_color_seq'),
 }
 _VARIABLES = {
     'xrd': ('broaden_on', 'mark_peaks', 'match_sample'),
     'tem': ('pdf',),
     'uvvis': ('legend', 'grid_lines'),
     'nmr': ('folder', 'search'),
+    'gcms': ('show_peak_labels', 'show_ms_panel', 'panel_labels', 'open_axes',
+             'outward_ticks', 'minor_ticks', 'show_y_ticklabels', 'grid_lines', 'legend'),
+    'csvplot': ('invert_x', 'invert_y', 'open_axes', 'outward_ticks', 'minor_ticks', 'grid_lines', 'legend'),
 }
 
 
@@ -30,6 +35,12 @@ def has_unsaved_work(views: dict[str, tk.Widget], pending_snapshots=None) -> boo
     if (tem is not None and (tem.files or tem.csv_path)) or tem_snapshot.get('files') or tem_snapshot.get('csv_path'):
         return True
     if (uvvis is not None and uvvis.spectra) or pending.get('uvvis', {}).get('spectra'):
+        return True
+    gcms = views.get('gcms')
+    if (gcms is not None and gcms.traces) or pending.get('gcms', {}).get('traces'):
+        return True
+    csvplot = views.get('csvplot')
+    if (csvplot is not None and csvplot.series) or pending.get('csvplot', {}).get('series'):
         return True
     if (nmr is not None and _nmr_has_work(nmr.doc)) or _nmr_has_work(pending.get('nmr', {}).get('doc', {})):
         return True
@@ -110,29 +121,37 @@ def restore_view_state(key: str, view: tk.Widget, snapshot: dict) -> None:
     for name in _FIELDS[key]:
         if name in state:
             setattr(view, name, state[name])
-    if key == 'xrd':
-        view._restoring = True
+    if key in ('xrd', 'gcms', 'csvplot'):
+        if key == 'xrd':
+            view._restoring = True
+        else:
+            view._suppress_schedule = True
     try:
         for name in _VARIABLES[key]:
             if name in state:
                 getattr(view, name).set(state[name])
-        if key in ('xrd', 'uvvis'):
+        if key in ('xrd', 'uvvis', 'gcms', 'csvplot'):
             _set_values(view.vars, state['vars'])
         if key == 'xrd':
             _set_values(view.phase_vars, state['phase_vars'])
     finally:
         if key == 'xrd':
             view._restoring = False
+        elif key in ('gcms', 'csvplot'):
+            view._suppress_schedule = False
 
-    if key in ('xrd', 'uvvis'):
+    if key in ('xrd', 'uvvis', 'gcms', 'csvplot'):
         if key == 'xrd':
             view.loaded_defaults = state['loaded_defaults']
             view.draw_palette()
             view.refresh_tree()
             if view.match is not None:
                 view.show_match()
-        else:
+        elif key == 'uvvis':
             view.sync_range()
+            view.refresh_list()
+        else:
+            view.sync_controls()
             view.refresh_list()
         if view._pending is not None:
             view.after_cancel(view._pending)

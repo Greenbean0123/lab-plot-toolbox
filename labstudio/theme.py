@@ -719,7 +719,7 @@ class Theme:
         # Pure monochrome 1.5px vector line icons for sidebar tools and empty-state badges.
         nav_sz = self.d(18)
         empty_sz = self.d(26)
-        for tool in ('xrd', 'rietveld', 'tem', 'uvvis', 'nmr'):
+        for tool in ('xrd', 'rietveld', 'tem', 'uvvis', 'nmr', 'gcms', 'csvplot'):
             self.image(f'icon.nav.{tool}', self.draw_icon(f'tool.{tool}', nav_sz, self.c['sidebar_muted']))
             self.image(f'icon.nav.{tool}.active', self.draw_icon(f'tool.{tool}', nav_sz, self.c['sidebar_title']))
             self.image(f'icon.empty.{tool}', self.draw_icon(f'tool.{tool}', empty_sz, self.c['muted']))
@@ -881,6 +881,20 @@ class Theme:
             g.line([(s * x, s * y) for x, y in pts], fill=col, width=w, joint='curve')
             for rx in (.20, .50, .80):
                 g.line([(s * rx, s * .74), (s * rx, s * .83)], fill=col, width=max(SS, round(w * .75)))
+        elif name == 'tool.gcms':
+            # Open L-axis with sharp chromatographic peaks
+            g.line([(s * .16, s * .18), (s * .16, s * .80), (s * .88, s * .80)], fill=col, width=max(SS, round(w * .90)), joint='curve')
+            pts = [(.18, .76), (.28, .76), (.33, .42), (.38, .76), (.48, .76), (.53, .22),
+                   (.58, .76), (.67, .76), (.72, .50), (.77, .76), (.86, .76)]
+            g.line([(s * x, s * y) for x, y in pts], fill=col, width=w, joint='curve')
+        elif name == 'tool.csvplot':
+            # Clean XY axes with multi-point line/scatter data curve
+            g.line([(s * .16, s * .18), (s * .16, s * .82), (s * .86, s * .82)], fill=col, width=max(SS, round(w * .88)), joint='curve')
+            pts = [(.24, .68), (.43, .46), (.61, .56), (.80, .28)]
+            g.line([(s * x, s * y) for x, y in pts], fill=col, width=max(SS, round(w * .88)), joint='curve')
+            dr = s * .065
+            for rx, ry in pts:
+                g.ellipse((s * rx - dr, s * ry - dr, s * rx + dr, s * ry + dr), fill=col)
         return im.resize((size, size), Image.Resampling.LANCZOS)
 
     def paper_shadow(self, w, h):
